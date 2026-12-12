@@ -7,7 +7,6 @@ $project = $PSScriptRoot
 $controllerPath = Join-Path $project 'target\debug\one-keyboard-one-mouse.exe'
 $layoutPath = Join-Path $project 'layout.json'
 $layoutExample = Join-Path $project 'layout.example.json'
-$layoutEditorPath = Join-Path $project 'target\windows-layout-editor.exe'
 $terminal = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $ssh = (Get-Command ssh.exe).Source
 $stateDirectory = Join-Path $env:LOCALAPPDATA 'one-keyboard-one-mouse'
@@ -19,7 +18,7 @@ $script:controller = $null
 function Find-Controller {
     if ($script:controller -and !$script:controller.HasExited) { return $script:controller.Id }
     $matchingProcess = Get-CimInstance Win32_Process -Filter "Name = 'one-keyboard-one-mouse.exe'" |
-        Where-Object { $_.ExecutablePath -eq $controllerPath -and $_.CommandLine -match '\srun\s+--control\s' } |
+        Where-Object { $_.ExecutablePath -eq $controllerPath -and $_.CommandLine -match '\srun\s+--(?:managed|control)\s' } |
         Select-Object -First 1
     if ($matchingProcess) { return $matchingProcess.ProcessId }
 }
@@ -41,7 +40,7 @@ function Start-Controller {
     }
     Ensure-Layout
     New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
-    $arguments = @('run', '--control', 'brick', 'layout.json')
+    $arguments = @('run', '--managed', 'brick', 'layout.json')
     if (Test-Path -LiteralPath $controllerPortPath) {
         $configuredPort = (Get-Content -LiteralPath $controllerPortPath -Raw).Trim()
         $port = [uint16]0
@@ -89,17 +88,18 @@ function Edit-File([string] $path) {
 }
 
 function Open-LayoutEditor {
-    Ensure-Layout
-    $opened = Get-Process -Name 'windows-layout-editor' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $layoutEditorPath -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
-        Select-Object -First 1
-    if ($opened -and (New-Object -ComObject WScript.Shell).AppActivate($opened.Id)) { return }
-    $editor = Get-Item -LiteralPath $layoutEditorPath -ErrorAction SilentlyContinue
-    $sources = Get-ChildItem -LiteralPath (Join-Path $project 'windows') -Filter '*.cs'
-    if (!$editor -or ($sources | Where-Object LastWriteTimeUtc -gt $editor.LastWriteTimeUtc)) {
-        & (Join-Path $project 'windows\build-layout-editor.ps1')
-    }
-    Start-Process -FilePath $layoutEditorPath -ArgumentList ('"{0}"' -f $layoutPath)
+    if (!(Find-Controller)) { Start-Controller }
+    $address = Join-Path $stateDirectory 'layout-editor-url.txt'
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    do {
+        $url = Get-Content -LiteralPath $address -Raw -ErrorAction SilentlyContinue
+        if ($url -match '^http://127\.0\.0\.1:[0-9]+/[a-f0-9]+/$') {
+            Start-Process $url
+            return
+        }
+        Start-Sleep -Milliseconds 125
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The layout editor could not start. See the controller log.'
 }
 
 function Open-Ssh([string] $destination) {

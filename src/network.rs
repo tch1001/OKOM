@@ -2,12 +2,14 @@ use crate::{
     config::Peers,
     input::{Button, Event, Position},
     platform,
+    shared::{Device, MAX_PROFILE, Profile, Shared},
 };
 use anyhow::{Context, Result, bail};
 use iroh::{
     Endpoint, EndpointId,
     endpoint::{ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream, presets},
 };
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{Ipv4Addr, SocketAddrV4},
@@ -18,9 +20,10 @@ use tokio::{io::AsyncReadExt, sync::Notify, time};
 
 const LEGACY: &[u8] = b"one-keyboard-one-mouse/1";
 const DATAGRAMS: &[u8] = b"one-keyboard-one-mouse/2";
-const ALPN: &[u8] = b"one-keyboard-one-mouse/3";
+const WAKE: &[u8] = b"one-keyboard-one-mouse/3";
+const ALPN: &[u8] = b"one-keyboard-one-mouse/4";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const SESSION_TIMEOUT: Duration = Duration::from_secs(18);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(4);
 const MOTION_INTERVAL: Duration = Duration::from_millis(4);
 const SETTLE: Duration = Duration::from_millis(45);
 const PACKET_SIZE: usize = 20;
@@ -139,6 +142,7 @@ impl Outbox {
 struct Link {
     events: Arc<Outbox>,
     connection: Connection,
+    device: Option<Device>,
 }
 
 #[derive(Clone, Default)]
@@ -147,7 +151,7 @@ pub struct Links(Arc<Mutex<BTreeMap<String, Link>>>);
 impl Links {
     pub fn wake_all(&self) {
         for link in self.0.lock().unwrap().values() {
-            if link.connection.alpn() == ALPN && link.connection.close_reason().is_none() {
+            if supports_wake(&link.connection) && link.connection.close_reason().is_none() {
                 link.events.push(Event::Wake);
             }
         }
@@ -176,6 +180,36 @@ impl Links {
             .close(1u32.into(), b"input consumer fell behind");
         false
     }
+
+    pub fn devices(&self) -> BTreeMap<String, Device> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, link)| {
+                link.connection
+                    .close_reason()
+                    .is_none()
+                    .then_some(link.device.as_ref())
+                    .flatten()
+                    .map(|device| (name.clone(), device.clone()))
+            })
+            .collect()
+    }
+
+    pub fn can_control(&self, name: &str) -> bool {
+        self.0.lock().unwrap().get(name).is_some_and(|link| {
+            link.connection.close_reason().is_none()
+                && link
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.can_control)
+        })
+    }
+}
+
+fn supports_wake(connection: &Connection) -> bool {
+    matches!(connection.alpn(), ALPN | WAKE)
 }
 
 struct Sink {
@@ -184,10 +218,12 @@ struct Sink {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<Button>,
     last_wake: Option<time::Instant>,
+    shared: Option<Shared>,
+    links: Links,
 }
 
 impl Sink {
-    fn handle(&mut self, peer: EndpointId, event: Event) {
+    fn handle(&mut self, peer: EndpointId, name: &str, event: Event) {
         if self.headless {
             return;
         }
@@ -202,10 +238,22 @@ impl Sink {
             }
             return;
         }
+        if self.shared.as_ref().is_some_and(|state| {
+            state
+                .leader(&self.links)
+                .is_some_and(|leader| leader != name)
+        }) {
+            self.release(peer);
+            return;
+        }
         if let Event::Enter(_) = event {
-            if self.owner.is_none() {
-                self.owner = Some(peer);
+            if let Some(previous) = self.owner.filter(|owner| *owner != peer) {
+                if self.shared.is_none() {
+                    return;
+                }
+                self.release(previous);
             }
+            self.owner = Some(peer);
         }
         if self.owner != Some(peer) {
             return;
@@ -258,10 +306,16 @@ pub async fn start(
     port: Option<u16>,
     headless: bool,
     links: Links,
+    shared: Option<Shared>,
 ) -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret)
-        .alpns(vec![ALPN.to_vec(), DATAGRAMS.to_vec(), LEGACY.to_vec()])
+        .alpns(vec![
+            ALPN.to_vec(),
+            WAKE.to_vec(),
+            DATAGRAMS.to_vec(),
+            LEGACY.to_vec(),
+        ])
         .transport_config(
             QuicTransportConfig::builder()
                 .datagram_send_buffer_size(PACKET_SIZE)
@@ -283,18 +337,28 @@ pub async fn start(
         keys: BTreeSet::new(),
         buttons: BTreeSet::new(),
         last_wake: None,
+        shared: shared.clone(),
+        links: links.clone(),
     }));
     let known: BTreeMap<_, _> = peers
         .iter()
         .map(|(name, peer)| (peer.id, name.clone()))
         .collect();
     for (name, peer) in peers.into_iter().filter(|(_, peer)| local < peer.id) {
-        let (endpoint, links, sink) = (endpoint.clone(), links.clone(), sink.clone());
+        let (endpoint, links, sink, shared) = (
+            endpoint.clone(),
+            links.clone(),
+            sink.clone(),
+            shared.clone(),
+        );
         tokio::spawn(async move {
             while !endpoint.is_closed() {
                 if let Ok(Ok(connection)) = time::timeout(CONNECT_TIMEOUT, async {
-                    let options = ConnectOptions::new()
-                        .with_additional_alpns(vec![DATAGRAMS.to_vec(), LEGACY.to_vec()]);
+                    let options = ConnectOptions::new().with_additional_alpns(vec![
+                        WAKE.to_vec(),
+                        DATAGRAMS.to_vec(),
+                        LEGACY.to_vec(),
+                    ]);
                     let connecting = endpoint
                         .connect_with_opts(peer.endpoint(), ALPN, options)
                         .await
@@ -304,7 +368,7 @@ pub async fn start(
                 })
                 .await
                 {
-                    let _ = session(connection, true, &name, &links, &sink).await;
+                    let _ = session(connection, true, &name, &links, &sink, shared.as_ref()).await;
                 }
                 time::sleep(Duration::from_secs(1)).await;
             }
@@ -313,13 +377,14 @@ pub async fn start(
     let listening = endpoint.clone();
     tokio::spawn(async move {
         while let Some(incoming) = listening.accept().await {
-            let (links, sink) = (links.clone(), sink.clone());
+            let (links, sink, shared) = (links.clone(), sink.clone(), shared.clone());
             let known = known.clone();
             tokio::spawn(async move {
                 if let Ok(Ok(connection)) = time::timeout(CONNECT_TIMEOUT, incoming).await {
                     let remote = connection.remote_id();
                     if let Some(name) = known.get(&remote).filter(|_| remote < local) {
-                        let _ = session(connection, false, name, &links, &sink).await;
+                        let _ =
+                            session(connection, false, name, &links, &sink, shared.as_ref()).await;
                     } else {
                         connection.close(2u32.into(), b"peer is not paired");
                     }
@@ -336,6 +401,7 @@ async fn session(
     name: &str,
     links: &Links,
     sink: &Mutex<Sink>,
+    shared: Option<&Shared>,
 ) -> Result<()> {
     let remote = connection.remote_id();
     let (mut outgoing, mut incoming) = time::timeout(CONNECT_TIMEOUT, async {
@@ -364,6 +430,7 @@ async fn session(
                 entry.insert(Link {
                     events: events.clone(),
                     connection: connection.clone(),
+                    device: None,
                 });
             }
             Entry::Occupied(_) => {
@@ -446,18 +513,18 @@ async fn session(
                     packet = connection.read_datagram(), if fast => {
                         let packet = packet.map_err(|error| anyhow::anyhow!(error))?;
                         if let Some(position) = Motion::decode(&packet).and_then(|m| motion.receive(m)) {
-                            sink.lock().unwrap().handle(remote, Event::Move(position));
+                            sink.lock().unwrap().handle(remote, name, Event::Move(position));
                         }
                     }
                 }
             };
             if !matches!(event, Event::Heartbeat) {
                 let mut sink = sink.lock().unwrap();
-                if !matches!(event, Event::Wake) || connection.alpn() == ALPN {
-                    sink.handle(remote, event);
+                if !matches!(event, Event::Wake) || supports_wake(&connection) {
+                    sink.handle(remote, name, event);
                 }
                 if let Some(position) = motion.advance() {
-                    sink.handle(remote, Event::Move(position));
+                    sink.handle(remote, name, Event::Move(position));
                 }
             }
         }
@@ -465,6 +532,7 @@ async fn session(
     let result: Result<()> = tokio::select! {
         result = transmit => result,
         result = receive => result,
+        result = exchange_settings(&connection, dialed, name, links, shared), if connection.alpn() == ALPN => result,
         _ = diagnostics => unreachable!(),
     };
     sink.lock().unwrap().release(remote);
@@ -475,6 +543,90 @@ async fn session(
         Err(error) => eprintln!("disconnected {name}: {error:#}"),
     }
     result
+}
+
+#[derive(Deserialize, Serialize)]
+struct Hello {
+    label: String,
+    device: Device,
+}
+
+async fn exchange_settings(
+    connection: &Connection,
+    dialed: bool,
+    name: &str,
+    links: &Links,
+    shared: Option<&Shared>,
+) -> Result<()> {
+    let (mut send, mut receive) = time::timeout(CONNECT_TIMEOUT, async {
+        if dialed {
+            connection.open_bi().await
+        } else {
+            connection.accept_bi().await
+        }
+    })
+    .await?
+    .map_err(|error| anyhow::anyhow!(error))?;
+    let hello = shared.map(|shared| Hello {
+        label: shared.home().to_owned(),
+        device: shared.device().clone(),
+    });
+    let remote: Option<Hello> = time::timeout(CONNECT_TIMEOUT, async {
+        write_settings(&mut send, &hello).await?;
+        read_settings(&mut receive).await
+    })
+    .await??;
+    if let (Some(shared), Some(remote)) = (shared, remote) {
+        if remote.label == name && remote.device.displays.len() <= 32 {
+            if let Some(link) = links.0.lock().unwrap().get_mut(name) {
+                link.device = Some(remote.device);
+            }
+            let mut profiles = shared.profiles();
+            let transmit = async {
+                loop {
+                    let profile = profiles.borrow_and_update().clone();
+                    time::timeout(CONNECT_TIMEOUT, write_settings(&mut send, profile.as_ref()))
+                        .await??;
+                    profiles.changed().await?;
+                }
+            };
+            let receive_profiles = async {
+                loop {
+                    let profile = read_settings::<Profile>(&mut receive).await?;
+                    if let Err(error) = shared.receive(profile) {
+                        eprintln!("shared layout from {name}: {error:#}");
+                    }
+                }
+            };
+            return tokio::select! { result = transmit => result, result = receive_profiles => result };
+        }
+    }
+    std::future::pending().await
+}
+
+async fn write_settings<T: Serialize>(stream: &mut SendStream, value: &T) -> Result<()> {
+    let contents = serde_json::to_vec(value)?;
+    if contents.len() > MAX_PROFILE {
+        bail!("oversized shared layout");
+    }
+    let mut frame = Vec::with_capacity(contents.len() + 4);
+    frame.extend_from_slice(&(contents.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&contents);
+    stream
+        .write_all(&frame)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(())
+}
+
+async fn read_settings<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<T> {
+    let length = AsyncReadExt::read_u32(stream).await? as usize;
+    if length > MAX_PROFILE {
+        bail!("oversized shared layout");
+    }
+    let mut contents = vec![0; length];
+    AsyncReadExt::read_exact(stream, &mut contents).await?;
+    Ok(serde_json::from_slice(&contents)?)
 }
 
 async fn write_event(stream: &mut SendStream, event: Event) -> Result<()> {

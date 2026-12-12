@@ -2,10 +2,11 @@ use crate::{
     input::{Button, Event, F12, Physical, Rect},
     network::Links,
     platform,
+    swap::SwapView,
     wake::{Packets, Shake},
 };
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -14,18 +15,43 @@ use std::{
 };
 use tokio::sync::watch;
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Layout {
     pub displays: BTreeMap<String, Rect>,
     #[serde(default)]
     pub keymap: BTreeMap<String, BTreeMap<u16, u16>>,
+    #[serde(default)]
+    pub priority: Vec<String>,
+    #[serde(default)]
+    pub swap: Option<crate::swap::Selection>,
 }
 
 impl Layout {
-    fn parse(contents: &[u8], home: &str) -> Result<Self> {
-        let layout: Self = serde_json::from_slice(contents)?;
-        if !layout.displays.contains_key(home) {
+    pub fn validate(&self, home: &str) -> Result<()> {
+        let layout = self;
+        if !home.is_empty() && !layout.displays.contains_key(home) {
             bail!("layout needs a display named {home}");
+        }
+        if layout.displays.len() > 32 || layout.keymap.values().any(|keys| keys.len() > 256) {
+            bail!("too many displays or keyboard mappings");
+        }
+        let distinct: BTreeSet<_> = layout.priority.iter().collect();
+        if distinct.len() != layout.priority.len()
+            || distinct
+                .iter()
+                .any(|name| !layout.displays.contains_key(*name))
+        {
+            bail!("controller priority must list each selected device only once");
+        }
+        if let Some(swap) = &layout.swap {
+            if swap.windows == swap.mac
+                || !layout.displays.contains_key(&swap.windows)
+                || !layout.displays.contains_key(&swap.mac)
+                || swap.windows_display.len() > 128
+                || swap.mac_display.len() > 128
+            {
+                bail!("choose two different devices and a display on each");
+            }
         }
         for (name, rect) in &layout.displays {
             if !(1..=32_768).contains(&rect.width)
@@ -48,6 +74,12 @@ impl Layout {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn parse(contents: &[u8], home: &str) -> Result<Self> {
+        let layout: Self = serde_json::from_slice(contents)?;
+        layout.validate(home)?;
         Ok(layout)
     }
 
@@ -156,6 +188,15 @@ pub struct Controller {
     eat_f12_up: bool,
     shake: Shake,
     wake_packets: Packets,
+    swap_changes: watch::Receiver<Option<SwapView>>,
+    swap: Option<SwapRouting>,
+    election: Option<crate::shared::Shared>,
+}
+
+struct SwapRouting {
+    view: SwapView,
+    control_peer: bool,
+    entered: bool,
 }
 
 impl Controller {
@@ -165,6 +206,8 @@ impl Controller {
         native: Rect,
         links: Links,
         wake_packets: Packets,
+        swap_changes: watch::Receiver<Option<SwapView>>,
+        election: Option<crate::shared::Shared>,
     ) -> Self {
         let layout = layout_changes.borrow().clone();
         Self {
@@ -180,6 +223,9 @@ impl Controller {
             eat_f12_up: false,
             shake: Shake::default(),
             wake_packets,
+            swap_changes,
+            swap: None,
+            election,
         }
     }
 
@@ -188,6 +234,7 @@ impl Controller {
     }
 
     pub fn reset(&mut self) {
+        self.leave_swapped_peer();
         if self.remote() {
             self.links.send(&self.current, Event::Leave);
             self.current.clone_from(&self.home);
@@ -195,6 +242,36 @@ impl Controller {
     }
 
     pub fn handle(&mut self, physical: Physical) -> bool {
+        if self
+            .election
+            .as_ref()
+            .is_some_and(|shared| shared.leader(&self.links).as_deref() != Some(self.home.as_str()))
+        {
+            self.reset();
+            self.keys.clear();
+            self.buttons.clear();
+            self.eat_f12_up = false;
+            return false;
+        }
+        if self.swap_changes.has_changed().unwrap_or(false) {
+            let previous_peer = self.swap.as_ref().map(|swap| swap.view.peer.clone());
+            let previous_selection = self.swap.as_ref().map(|swap| swap.control_peer);
+            let view = self.swap_changes.borrow_and_update().clone();
+            self.reset();
+            self.swap = view
+                .filter(|view| {
+                    view.peer != self.home && self.layout.displays.contains_key(&view.peer)
+                })
+                .map(|view| SwapRouting {
+                    control_peer: if previous_peer.as_deref() == Some(view.peer.as_str()) {
+                        previous_selection.unwrap_or(true)
+                    } else {
+                        true
+                    },
+                    view,
+                    entered: false,
+                });
+        }
         if self.keys.is_empty()
             && self.buttons.is_empty()
             && self.layout_changes.has_changed().unwrap_or(false)
@@ -204,6 +281,64 @@ impl Controller {
         }
         if self.remote() && !self.links.online(&self.current) {
             self.reset();
+        }
+        if self.swap.is_some() {
+            match physical {
+                Physical::Motion { x, y, dx, dy } => {
+                    self.track_wake(dx);
+                    return self.swapped_motion(x, y, dx, dy);
+                }
+                Physical::Key { code: F12, down } => {
+                    if down && !self.eat_f12_up {
+                        self.leave_swapped_peer();
+                        if let Some(swap) = &mut self.swap {
+                            swap.control_peer = !swap.control_peer;
+                        }
+                    }
+                    self.eat_f12_up = down;
+                    return true;
+                }
+                Physical::Key {
+                    code: 41,
+                    down: true,
+                } => {
+                    if let Some(shared) = self
+                        .election
+                        .as_ref()
+                        .filter(|_| self.swap.as_ref().is_some_and(|swap| swap.view.integrated))
+                    {
+                        let profile = shared.profile();
+                        if profile
+                            .layout
+                            .swap
+                            .as_ref()
+                            .is_some_and(|swap| swap.enabled)
+                        {
+                            let shared = shared.clone();
+                            tokio::spawn(async move {
+                                let mut layout = (*profile.layout).clone();
+                                if let Some(swap) = &mut layout.swap {
+                                    swap.enabled = false;
+                                }
+                                if let Err(error) = shared.save(profile.version, layout) {
+                                    eprintln!("stopping display swap: {error:#}");
+                                }
+                            });
+                        }
+                    }
+                    return false;
+                }
+                _ => {
+                    if self
+                        .swap
+                        .as_ref()
+                        .is_some_and(|swap| swap.control_peer && !swap.entered)
+                        && let Some((x, y)) = platform::cursor_position()
+                    {
+                        self.swapped_motion(x, y, 0, 0);
+                    }
+                }
+            }
         }
         let event = match physical {
             Physical::CaptureLost => {
@@ -233,7 +368,7 @@ impl Controller {
                     self.keys.remove(&code);
                 }
                 if shared {
-                    return self.remote();
+                    return self.remote() || self.swap.as_ref().is_some_and(|swap| swap.entered);
                 }
                 Event::Key { code: mapped, down }
             }
@@ -243,7 +378,7 @@ impl Controller {
                 } else {
                     self.keys.remove(&0);
                 }
-                return self.remote();
+                return self.remote() || self.swap.as_ref().is_some_and(|swap| swap.entered);
             }
             Physical::Button { button, down } => {
                 if down {
@@ -259,15 +394,30 @@ impl Controller {
     }
 
     fn map_key(&self, code: u16) -> u16 {
+        let target = self
+            .swap
+            .as_ref()
+            .filter(|swap| swap.entered)
+            .map_or(self.current.as_str(), |swap| swap.view.peer.as_str());
         self.layout
             .keymap
-            .get(&self.current)
+            .get(target)
             .and_then(|map| map.get(&code))
             .copied()
             .unwrap_or(code)
     }
 
     fn forward(&mut self, event: Event) -> bool {
+        if let Some(swap) = &mut self.swap {
+            if !swap.entered {
+                return false;
+            }
+            if self.links.send(&swap.view.peer, event) {
+                return true;
+            }
+            swap.entered = false;
+            return false;
+        }
         if !self.remote() {
             return false;
         }
@@ -279,10 +429,7 @@ impl Controller {
     }
 
     fn motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
-        if self.shake.observe(dx, Instant::now()) {
-            self.links.wake_all();
-            self.wake_packets.send();
-        }
+        self.track_wake(dx);
         let rect = self.layout.displays[&self.current];
         let (px, py, dx, dy) = if self.remote() {
             (self.point.0, self.point.1, dx, dy)
@@ -326,6 +473,93 @@ impl Controller {
         }
         self.point = rect.clamp(px.saturating_add(dx), py.saturating_add(dy));
         self.forward(Event::Move(rect.normalize(self.point.0, self.point.1)))
+    }
+
+    fn track_wake(&mut self, dx: i32) {
+        if self.shake.observe(dx, Instant::now()) {
+            self.links.wake_all();
+            self.wake_packets.send();
+        }
+    }
+
+    fn leave_swapped_peer(&mut self) {
+        if let Some(swap) = &mut self.swap {
+            if std::mem::replace(&mut swap.entered, false) {
+                self.links.send(&swap.view.peer, Event::Leave);
+            }
+        }
+    }
+
+    fn swapped_motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+        let Some(swap) = &self.swap else { return false };
+        let view = &swap.view;
+        let region = if swap.control_peer {
+            view.image_rect()
+        } else {
+            view.display
+        };
+        if view.integrated
+            && self.keys.is_empty()
+            && self.buttons.is_empty()
+            && (view.display.contains(x, y) || swap.entered)
+        {
+            let (from, to) = if swap.control_peer {
+                (&self.home, &view.peer)
+            } else {
+                (&view.peer, &self.home)
+            };
+            let from_rect = self.layout.displays[from];
+            let (px, py) = from_rect.project(region.normalize(x, y));
+            let edge_dx = if x <= region.x {
+                dx.min(0)
+            } else if x >= region.x + region.width - 1 {
+                dx.max(0)
+            } else {
+                0
+            };
+            let edge_dy = if y <= region.y {
+                dy.min(0)
+            } else if y >= region.y + region.height - 1 {
+                dy.max(0)
+            } else {
+                0
+            };
+            if let Some((_, nx, ny)) =
+                self.layout
+                    .neighbor(from, px, py, edge_dx, edge_dy, |name| name == to)
+            {
+                let position = self.layout.displays[to].normalize(nx, ny);
+                let destination = if swap.control_peer {
+                    view.display
+                } else {
+                    view.image_rect()
+                };
+                let peer_mode = !swap.control_peer;
+                self.leave_swapped_peer();
+                let swap = self.swap.as_mut().unwrap();
+                swap.control_peer = peer_mode;
+                if peer_mode {
+                    swap.entered = self.links.send(&swap.view.peer, Event::Enter(position));
+                }
+                platform::warp(destination.project(position));
+                return true;
+            }
+        }
+        if !swap.control_peer
+            || (!view.display.contains(x, y) && (self.buttons.is_empty() || !swap.entered))
+        {
+            self.leave_swapped_peer();
+            return false;
+        }
+        let position = region.normalize(x, y);
+        let swap = self.swap.as_mut().unwrap();
+        let event = if swap.entered {
+            Event::Move(position)
+        } else {
+            Event::Enter(position)
+        };
+        swap.entered = self.links.send(&swap.view.peer, event);
+        false
     }
 }
 
@@ -393,6 +627,8 @@ mod tests {
                 ),
             ]),
             keymap: BTreeMap::new(),
+            priority: Vec::new(),
+            swap: None,
         };
         assert_eq!(
             layout.neighbor("home", 99, 55, 2, 0, |_| true),

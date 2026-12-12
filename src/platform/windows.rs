@@ -10,7 +10,8 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -25,12 +26,53 @@ thread_local! {
     static CONTROL: RefCell<Option<Controller>> = const { RefCell::new(None) };
     static PREVIOUS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
 }
+static OUTPUT_DESKTOP: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
 
 pub fn initialize(_capture: bool) -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     Ok(())
+}
+
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut cursor = POINT::default();
+    (unsafe { GetCursorPos(&mut cursor) } != 0).then_some((cursor.x, cursor.y))
+}
+
+pub fn displays() -> Vec<crate::shared::Display> {
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> i32 {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } != 0 {
+            let length = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let id = String::from_utf16_lossy(&info.szDevice[..length]);
+            let rect = info.monitorInfo.rcMonitor;
+            let label = format!(
+                "{} · {} × {}",
+                id.trim_start_matches(r"\\.\"),
+                rect.right - rect.left,
+                rect.bottom - rect.top
+            );
+            unsafe { &mut *(out as *mut Vec<crate::shared::Display>) }
+                .push(crate::shared::Display { id, label });
+        }
+        1
+    }
+    let mut displays = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect),
+            (&mut displays as *mut Vec<_>) as LPARAM,
+        );
+    }
+    displays
 }
 
 pub fn bounds() -> Result<Rect> {
@@ -231,7 +273,7 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
 
 pub fn warp((x, y): (i32, i32)) {
     if let Ok(rect) = bounds() {
-        inject(Event::Move(rect.normalize(x, y)));
+        move_cursor(rect.normalize(x, y));
     }
 }
 
@@ -259,12 +301,21 @@ fn submit(input: INPUT) {
 
 pub fn inject(event: Event) {
     match event {
-        Event::Move(pos) | Event::Enter(pos) => mouse(
-            pos.x.into(),
-            pos.y.into(),
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        ),
+        Event::Move(pos) | Event::Enter(pos) => {
+            let mut target = OUTPUT_DESKTOP.lock().unwrap();
+            if matches!(event, Event::Enter(_)) {
+                *target = crate::config::state_dir()
+                    .ok()
+                    .and_then(|state| crate::swap::target_display(&state));
+            }
+            let position = target
+                .and_then(|rect| {
+                    let (x, y) = rect.project(pos);
+                    bounds().ok().map(|desktop| desktop.normalize(x, y))
+                })
+                .unwrap_or(pos);
+            move_cursor(position);
+        }
         Event::Key { code, down } => {
             let virtual_key = match code {
                 72 => Some(VK_PAUSE),
@@ -330,6 +381,15 @@ pub fn inject(event: Event) {
         }
         Event::Leave | Event::Wake | Event::Heartbeat => {}
     }
+}
+
+fn move_cursor(pos: crate::input::Position) {
+    mouse(
+        pos.x.into(),
+        pos.y.into(),
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    );
 }
 
 #[cfg(test)]

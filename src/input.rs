@@ -41,7 +41,7 @@ pub enum Physical {
     CaptureLost,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -50,6 +50,10 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+
     pub fn clamp(self, x: i32, y: i32) -> (i32, i32) {
         (
             x.clamp(self.x, self.x + self.width - 1),

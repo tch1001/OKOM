@@ -9,6 +9,19 @@ use std::{ffi::c_void, ptr::null_mut, sync::Mutex};
 type Object = *mut c_void;
 type TapCallback = unsafe extern "C" fn(Object, u32, Object, Object) -> Object;
 
+unsafe extern "C" {
+    fn okom_is_menu_bar_bundle() -> bool;
+    fn okom_run_menu_bar(start_at_login: bool);
+}
+
+pub fn is_menu_bar_bundle() -> bool {
+    unsafe { okom_is_menu_bar_bundle() }
+}
+
+pub fn run_menu_bar(start_at_login: bool) {
+    unsafe { okom_run_menu_bar(start_at_login) }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Point {
@@ -29,6 +42,7 @@ struct Bounds {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGGetActiveDisplayList(max: u32, list: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayIsInMirrorSet(display: u32) -> u32;
     fn CGDisplayBounds(display: u32) -> Bounds;
     fn CGWarpMouseCursorPosition(point: Point) -> i32;
     fn CGPreflightListenEventAccess() -> bool;
@@ -193,6 +207,39 @@ pub fn bounds() -> Result<Rect> {
         width: (right - left) as i32,
         height: (bottom - top) as i32,
     })
+}
+
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let point = cursor();
+    Some((point.x as i32, point.y as i32))
+}
+
+pub fn displays() -> Vec<crate::shared::Display> {
+    let mut displays = [0; 32];
+    let mut count = 0;
+    if unsafe { CGGetActiveDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut count) }
+        != 0
+    {
+        return Vec::new();
+    }
+    displays
+        .into_iter()
+        .take(count as usize)
+        .filter(|&id| unsafe { CGDisplayIsInMirrorSet(id) } == 0)
+        .enumerate()
+        .map(|(index, id)| {
+            let bounds = unsafe { CGDisplayBounds(id) };
+            crate::shared::Display {
+                id: id.to_string(),
+                label: format!(
+                    "Display {} · {} × {}",
+                    index + 1,
+                    bounds.size.width,
+                    bounds.size.height
+                ),
+            }
+        })
+        .collect()
 }
 
 pub fn run_capture(controller: Controller) -> Result<()> {
@@ -420,7 +467,10 @@ pub fn inject(event: Event) {
         let event = match event {
             Event::Enter(pos) | Event::Move(pos) => {
                 if output.desktop.is_none() || matches!(event, Event::Enter(_)) {
-                    output.desktop = bounds().ok();
+                    output.desktop = crate::config::state_dir()
+                        .ok()
+                        .and_then(|state| crate::swap::target_display(&state))
+                        .or_else(|| bounds().ok());
                 }
                 let Some(rect) = output.desktop else {
                     return;

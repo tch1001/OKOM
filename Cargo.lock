@@ -2060,6 +2060,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "one-keyboard-one-mouse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "cc",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2067,19 +2084,6 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 dependencies = [
  "critical-section",
  "portable-atomic",
-]
-
-[[package]]
-name = "one-keyboard-one-mouse"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "iroh",
- "serde",
- "serde_json",
- "tokio",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
