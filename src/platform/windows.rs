@@ -1,0 +1,311 @@
+use super::KEYS;
+use crate::{
+    controller::Controller,
+    input::{Button, Event, Physical, Rect},
+};
+use anyhow::{Result, bail};
+use std::{
+    cell::{Cell, RefCell},
+    mem::size_of,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{LPARAM, LRESULT, POINT, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+thread_local! {
+    static CONTROL: RefCell<Option<Controller>> = const { RefCell::new(None) };
+    static PREVIOUS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+}
+
+pub fn initialize(_capture: bool) -> Result<()> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    Ok(())
+}
+
+pub fn bounds() -> Result<Rect> {
+    let rect = unsafe {
+        Rect {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    if rect.width <= 0 || rect.height <= 0 {
+        bail!("no Windows desktop is available");
+    }
+    Ok(rect)
+}
+
+pub fn run_capture(controller: Controller) -> Result<()> {
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut cursor);
+    }
+    PREVIOUS.set((cursor.x, cursor.y));
+    CONTROL.with(|control| *control.borrow_mut() = Some(controller));
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
+        if keyboard.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
+        if mouse.is_null() {
+            let error = std::io::Error::last_os_error();
+            UnhookWindowsHookEx(keyboard);
+            return Err(error.into());
+        }
+        let mut message = MSG::default();
+        let status = loop {
+            let status = GetMessageW(&mut message, null_mut(), 0, 0);
+            if status <= 0 {
+                break status;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        };
+        UnhookWindowsHookEx(mouse);
+        UnhookWindowsHookEx(keyboard);
+        route(Physical::CaptureLost);
+        if status == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn route(event: Physical) -> bool {
+    CONTROL.with(|control| {
+        control
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().map(|controller| controller.handle(event)))
+            .unwrap_or(false)
+    })
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let event = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
+        if event.flags & LLKHF_INJECTED == 0 {
+            let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let scan = event.scanCode as u16
+                | if event.flags & LLKHF_EXTENDED != 0 {
+                    0x100
+                } else {
+                    0
+                };
+            let key = match event.vkCode as u16 {
+                VK_PAUSE => Some(72),
+                VK_NUMLOCK => Some(83),
+                _ => KEYS
+                    .iter()
+                    .find(|(_, win, _)| *win == scan)
+                    .map(|&(id, _, _)| id),
+            };
+            let physical = match key {
+                Some(code) => Physical::Key { code, down },
+                None => Physical::UnmappedKey { down },
+            };
+            if route(physical) {
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let event = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
+        let x = event.pt.x;
+        let y = event.pt.y;
+        let message = message as u32;
+        if event.flags & LLMHF_INJECTED != 0 {
+            // Keep the reference position in sync with synthetic warps and incoming cursor moves.
+            if message == WM_MOUSEMOVE {
+                PREVIOUS.set((x, y));
+            }
+        } else {
+            let was_remote = message == WM_MOUSEMOVE
+                && CONTROL.with(|controller| {
+                    controller
+                        .try_borrow()
+                        .is_ok_and(|slot| slot.as_ref().is_some_and(Controller::remote))
+                });
+            let detail = (event.mouseData >> 16) as i16;
+            let physical = match message {
+                WM_MOUSEMOVE => {
+                    // Suppressed moves do not advance the desktop cursor. Each proposal
+                    // is relative to the parked cursor, not the previous proposal.
+                    let (old_x, old_y) = if was_remote {
+                        let mut cursor = POINT { x: 0, y: 0 };
+                        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+                            (cursor.x, cursor.y)
+                        } else {
+                            PREVIOUS.get()
+                        }
+                    } else {
+                        PREVIOUS.replace((x, y))
+                    };
+                    Some(Physical::Motion {
+                        x,
+                        y,
+                        dx: x - old_x,
+                        dy: y - old_y,
+                    })
+                }
+                WM_MOUSEWHEEL => Some(Physical::Scroll { x: 0, y: detail }),
+                WM_MOUSEHWHEEL => Some(Physical::Scroll { x: detail, y: 0 }),
+                WM_LBUTTONDOWN | WM_LBUTTONUP => Some(Physical::Button {
+                    button: Button::Left,
+                    down: message == WM_LBUTTONDOWN,
+                }),
+                WM_RBUTTONDOWN | WM_RBUTTONUP => Some(Physical::Button {
+                    button: Button::Right,
+                    down: message == WM_RBUTTONDOWN,
+                }),
+                WM_MBUTTONDOWN | WM_MBUTTONUP => Some(Physical::Button {
+                    button: Button::Middle,
+                    down: message == WM_MBUTTONDOWN,
+                }),
+                WM_XBUTTONDOWN | WM_XBUTTONUP => Some(Physical::Button {
+                    button: if detail as u16 == XBUTTON1 {
+                        Button::Back
+                    } else {
+                        Button::Forward
+                    },
+                    down: message == WM_XBUTTONDOWN,
+                }),
+                _ => None,
+            };
+            if physical.is_some_and(route) {
+                let remote = CONTROL.with(|controller| {
+                    controller.borrow().as_ref().is_some_and(Controller::remote)
+                });
+                if message == WM_MOUSEMOVE && remote && !was_remote {
+                    if let Ok(rect) = bounds() {
+                        warp((rect.x + rect.width / 2, rect.y + rect.height / 2));
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, message as WPARAM, data) }
+}
+
+pub fn warp((x, y): (i32, i32)) {
+    if let Ok(rect) = bounds() {
+        inject(Event::Move(rect.normalize(x, y)));
+    }
+}
+
+fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) {
+    submit(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+}
+
+fn submit(input: INPUT) {
+    unsafe {
+        SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn inject(event: Event) {
+    match event {
+        Event::Move(pos) | Event::Enter(pos) => mouse(
+            pos.x.into(),
+            pos.y.into(),
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ),
+        Event::Key { code, down } => {
+            if let Some(&(_, scan, _)) = KEYS.iter().find(|(id, _, _)| *id == code) {
+                if code == 72 {
+                    submit(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_PAUSE,
+                                wScan: 0,
+                                dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
+                    return;
+                }
+                let mut flags = KEYEVENTF_SCANCODE;
+                if !down {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                if scan & 0x100 != 0 {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                submit(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: scan & 0xff,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+        Event::Button { button, down } => {
+            let (press, release, data) = match button {
+                Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                Button::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1.into()),
+                Button::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2.into()),
+            };
+            mouse(0, 0, data, if down { press } else { release });
+        }
+        Event::Scroll { x, y } => {
+            if x != 0 {
+                mouse(0, 0, i32::from(x) as u32, MOUSEEVENTF_HWHEEL);
+            }
+            if y != 0 {
+                mouse(0, 0, i32::from(y) as u32, MOUSEEVENTF_WHEEL);
+            }
+        }
+        Event::Leave | Event::Wake | Event::Heartbeat => {}
+    }
+}
+
+pub fn wake_display() {
+    use windows_sys::Win32::System::Power::{ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+    if unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) } == 0 {
+        eprintln!("display wake failed: {}", std::io::Error::last_os_error());
+    } else {
+        eprintln!("peer requested display wake");
+    }
+}

@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-gnu]
+# The GNU PE linker otherwise tries to export the full Iroh dependency graph.
+rustflags = ["-Clink-arg=-Wl,--exclude-all-symbols"]

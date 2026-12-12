@@ -1,0 +1,446 @@
+use super::KEYS;
+use crate::{
+    controller::Controller,
+    input::{Button, Event, Physical, Rect},
+};
+use anyhow::{Result, bail};
+use std::{ffi::c_void, ptr::null_mut, sync::Mutex};
+
+type Object = *mut c_void;
+type TapCallback = unsafe extern "C" fn(Object, u32, Object, Object) -> Object;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+#[repr(C)]
+struct Size {
+    width: f64,
+    height: f64,
+}
+#[repr(C)]
+struct Bounds {
+    origin: Point,
+    size: Size,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGGetActiveDisplayList(max: u32, list: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayBounds(display: u32) -> Bounds;
+    fn CGWarpMouseCursorPosition(point: Point) -> i32;
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
+    fn CGEventTapCreate(
+        location: u32,
+        placement: u32,
+        options: u32,
+        mask: u64,
+        callback: TapCallback,
+        state: Object,
+    ) -> Object;
+    fn CGEventTapEnable(tap: Object, enable: bool);
+    fn CGEventCreate(source: Object) -> Object;
+    fn CGEventCreateMouseEvent(source: Object, kind: u32, point: Point, button: u32) -> Object;
+    fn CGEventCreateKeyboardEvent(source: Object, key: u16, down: bool) -> Object;
+    fn CGEventCreateScrollWheelEvent(
+        source: Object,
+        unit: u32,
+        wheels: u32,
+        wheel1: i32,
+        ...
+    ) -> Object;
+    fn CGEventGetLocation(event: Object) -> Point;
+    fn CGEventGetFlags(event: Object) -> u64;
+    fn CGEventGetIntegerValueField(event: Object, field: u32) -> i64;
+    fn CGEventSetIntegerValueField(event: Object, field: u32, value: i64);
+    fn CGEventSetFlags(event: Object, flags: u64);
+    fn CGEventSetType(event: Object, kind: u32);
+    fn CGEventPost(location: u32, event: Object);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopCommonModes: Object;
+    fn CFStringCreateWithCString(
+        allocator: Object,
+        text: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> Object;
+    fn CFMachPortCreateRunLoopSource(allocator: Object, port: Object, order: isize) -> Object;
+    fn CFRunLoopGetCurrent() -> Object;
+    fn CFRunLoopAddSource(run_loop: Object, source: Object, mode: Object);
+    fn CFRunLoopRun();
+    fn CFRelease(object: Object);
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionDeclareUserActivity(name: Object, kind: u32, assertion: *mut u32) -> i32;
+}
+
+static DISPLAY_ACTIVITY: Mutex<u32> = Mutex::new(0);
+
+pub fn wake_display() {
+    let mut assertion = DISPLAY_ACTIVITY.lock().unwrap();
+    unsafe {
+        let name =
+            CFStringCreateWithCString(null_mut(), c"One Keyboard One Mouse".as_ptr(), 0x08000100);
+        if name.is_null() {
+            return;
+        }
+        let result = IOPMAssertionDeclareUserActivity(name, 1, &mut *assertion);
+        CFRelease(name);
+        if result == 0 {
+            eprintln!("peer requested display wake");
+        } else {
+            eprintln!("display wake failed: {result:#x}");
+        }
+    }
+}
+
+const SOURCE_USER_DATA: u32 = 42;
+const SOURCE_MARK: i64 = 0x4f4b4f4d;
+const KEY_CODE: u32 = 9;
+const BUTTON_NUMBER: u32 = 3;
+const DELTA_X: u32 = 4;
+const DELTA_Y: u32 = 5;
+const WHEEL_Y: u32 = 11;
+const WHEEL_X: u32 = 12;
+
+// (USB HID, device-specific flag, generic flag) for left/right modifiers.
+const MODIFIERS: &[(u16, u64, u64)] = &[
+    (224, 0x0001, 1 << 18),
+    (225, 0x0002, 1 << 17),
+    (226, 0x0020, 1 << 19),
+    (227, 0x0008, 1 << 20),
+    (228, 0x2000, 1 << 18),
+    (229, 0x0004, 1 << 17),
+    (230, 0x0040, 1 << 19),
+    (231, 0x0010, 1 << 20),
+];
+
+struct Capture {
+    controller: Controller,
+    tap: Object,
+    modifier_keys: u64,
+    caps_lock: bool,
+}
+
+pub fn initialize(capture: bool) -> Result<()> {
+    unsafe {
+        if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
+            bail!(
+                "allow Accessibility access for this app or its terminal in macOS System Settings, then rerun it from the desktop"
+            );
+        }
+        if capture && !CGPreflightListenEventAccess() && !CGRequestListenEventAccess() {
+            bail!(
+                "allow Input Monitoring in macOS System Settings, then rerun the app from the desktop"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn bounds() -> Result<Rect> {
+    let mut displays = [0; 32];
+    let mut count = 0;
+    if unsafe { CGGetActiveDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut count) }
+        != 0
+        || count == 0
+    {
+        bail!("no macOS desktop is available");
+    }
+    let mut left = f64::INFINITY;
+    let mut top = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    for display in displays.into_iter().take(count as usize) {
+        let bounds = unsafe { CGDisplayBounds(display) };
+        left = left.min(bounds.origin.x);
+        top = top.min(bounds.origin.y);
+        right = right.max(bounds.origin.x + bounds.size.width);
+        bottom = bottom.max(bounds.origin.y + bounds.size.height);
+    }
+    Ok(Rect {
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as i32,
+        height: (bottom - top) as i32,
+    })
+}
+
+pub fn run_capture(controller: Controller) -> Result<()> {
+    let mut state = Capture {
+        controller,
+        tap: null_mut(),
+        modifier_keys: 0,
+        caps_lock: false,
+    };
+    let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
+        .into_iter()
+        .fold(0, |mask, kind| mask | (1 << kind));
+    unsafe {
+        state.tap = CGEventTapCreate(1, 0, 0, mask, capture, (&mut state as *mut Capture).cast());
+        if state.tap.is_null() {
+            bail!(
+                "could not start the macOS event tap; confirm Accessibility and Input Monitoring permissions"
+            );
+        }
+        let source = CFMachPortCreateRunLoopSource(null_mut(), state.tap, 0);
+        if source.is_null() {
+            CFRelease(state.tap);
+            bail!("could not install the macOS event tap");
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+        CGEventTapEnable(state.tap, true);
+        CFRunLoopRun();
+        state.controller.reset();
+        CFRelease(source);
+        CFRelease(state.tap);
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn capture(_proxy: Object, kind: u32, event: Object, state: Object) -> Object {
+    let state = unsafe { &mut *state.cast::<Capture>() };
+    if matches!(kind, 0xffff_fffe | 0xffff_ffff) {
+        state.controller.handle(Physical::CaptureLost);
+        state.modifier_keys = 0;
+        unsafe {
+            CGEventTapEnable(state.tap, true);
+        }
+        return event;
+    }
+    let field = |key| unsafe { CGEventGetIntegerValueField(event, key) };
+    if field(SOURCE_USER_DATA) == SOURCE_MARK {
+        return event;
+    }
+    let physical = match kind {
+        5 | 6 | 7 | 27 => {
+            let pos = unsafe { CGEventGetLocation(event) };
+            Physical::Motion {
+                x: pos.x as i32,
+                y: pos.y as i32,
+                dx: field(DELTA_X) as i32,
+                dy: field(DELTA_Y) as i32,
+            }
+        }
+        10..=12 => {
+            let virtual_key = field(KEY_CODE) as u16;
+            let key = KEYS
+                .iter()
+                .find(|(_, _, mac)| *mac == virtual_key)
+                .map(|&(id, _, _)| id);
+            if kind == 12 {
+                let flags = unsafe { CGEventGetFlags(event) };
+                if key == Some(57) {
+                    let enabled = flags & (1 << 16) != 0;
+                    if enabled == state.caps_lock {
+                        return event;
+                    }
+                    state.caps_lock = enabled;
+                    let swallow = state.controller.handle(Physical::Key {
+                        code: 57,
+                        down: true,
+                    });
+                    state.controller.handle(Physical::Key {
+                        code: 57,
+                        down: false,
+                    });
+                    return if swallow { null_mut() } else { event };
+                }
+                let Some(&(key, device, generic)) =
+                    MODIFIERS.iter().find(|&&(id, _, _)| Some(id) == key)
+                else {
+                    return event;
+                };
+                let mask = 1 << (key - 224);
+                let down = flags & device != 0
+                    || (flags & generic != 0 && state.modifier_keys & mask == 0);
+                if down {
+                    state.modifier_keys |= mask;
+                } else {
+                    state.modifier_keys &= !mask;
+                }
+                Physical::Key { code: key, down }
+            } else {
+                match key {
+                    Some(code) => Physical::Key {
+                        code,
+                        down: kind == 10,
+                    },
+                    None => Physical::UnmappedKey { down: kind == 10 },
+                }
+            }
+        }
+        22 => {
+            let wheel = |delta: i64| {
+                delta
+                    .saturating_mul(120)
+                    .clamp(i16::MIN.into(), i16::MAX.into()) as i16
+            };
+            Physical::Scroll {
+                x: wheel(-field(WHEEL_X)),
+                y: wheel(field(WHEEL_Y)),
+            }
+        }
+        1..=4 | 25 | 26 => {
+            let button = match field(BUTTON_NUMBER) {
+                0 => Button::Left,
+                1 => Button::Right,
+                2 => Button::Middle,
+                3 => Button::Back,
+                4 => Button::Forward,
+                _ => return event,
+            };
+            Physical::Button {
+                button,
+                down: matches!(kind, 1 | 3 | 25),
+            }
+        }
+        _ => return event,
+    };
+    if state.controller.handle(physical) {
+        null_mut()
+    } else {
+        event
+    }
+}
+
+#[derive(Default)]
+struct Output {
+    modifiers: u64,
+    buttons: u8,
+    desktop: Option<Rect>,
+    position: Option<Point>,
+}
+static OUTPUT: Mutex<Output> = Mutex::new(Output {
+    modifiers: 0,
+    buttons: 0,
+    desktop: None,
+    position: None,
+});
+
+fn button_number(button: Button) -> u32 {
+    match button {
+        Button::Left => 0,
+        Button::Right => 1,
+        Button::Middle => 2,
+        Button::Back => 3,
+        Button::Forward => 4,
+    }
+}
+
+fn cursor() -> Point {
+    unsafe {
+        let event = CGEventCreate(null_mut());
+        if event.is_null() {
+            return Point { x: 0., y: 0. };
+        }
+        let point = CGEventGetLocation(event);
+        CFRelease(event);
+        point
+    }
+}
+
+pub fn warp((x, y): (i32, i32)) {
+    unsafe {
+        CGWarpMouseCursorPosition(Point {
+            x: x.into(),
+            y: y.into(),
+        });
+    }
+}
+
+pub fn inject(event: Event) {
+    let mut output = OUTPUT.lock().unwrap();
+    unsafe {
+        let source = null_mut();
+        let event = match event {
+            Event::Enter(pos) | Event::Move(pos) => {
+                if output.desktop.is_none() || matches!(event, Event::Enter(_)) {
+                    output.desktop = bounds().ok();
+                }
+                let Some(rect) = output.desktop else {
+                    return;
+                };
+                let (x, y) = rect.project(pos);
+                let point = Point {
+                    x: x.into(),
+                    y: y.into(),
+                };
+                // CGEventPost is asynchronous. A click in the same batch must use
+                // the commanded position even before the system cursor catches up.
+                output.position = Some(point);
+                let indexed = output.buttons.trailing_zeros();
+                let (kind, button) = match indexed {
+                    0 => (6, 0),
+                    1 => (7, 1),
+                    2..=4 => (27, indexed),
+                    _ => (5, 0),
+                };
+                CGEventCreateMouseEvent(source, kind, point, button)
+            }
+            Event::Button { button, down } => {
+                let index = button_number(button);
+                if down {
+                    output.buttons |= 1 << index;
+                } else {
+                    output.buttons &= !(1 << index);
+                }
+                let kind = match (button, down) {
+                    (Button::Left, true) => 1,
+                    (Button::Left, false) => 2,
+                    (Button::Right, true) => 3,
+                    (Button::Right, false) => 4,
+                    (_, true) => 25,
+                    (_, false) => 26,
+                };
+                CGEventCreateMouseEvent(source, kind, output.position.unwrap_or_else(cursor), index)
+            }
+            Event::Key { code, down } => {
+                let Some(&(_, _, key)) = KEYS
+                    .iter()
+                    .find(|(id, _, key)| *id == code && *key != u16::MAX)
+                else {
+                    return;
+                };
+                let event = CGEventCreateKeyboardEvent(source, key, down);
+                if event.is_null() {
+                    return;
+                }
+                if let Some(&(_, device, _)) = MODIFIERS.iter().find(|&&(id, _, _)| id == code) {
+                    if down {
+                        output.modifiers |= device;
+                    } else {
+                        output.modifiers &= !device;
+                    }
+                    CGEventSetType(event, 12);
+                }
+                event
+            }
+            Event::Scroll { x, y } => {
+                let x = -(i32::from(x) / 3);
+                let y = i32::from(y) / 3;
+                CGEventCreateScrollWheelEvent(source, 0, 2, y, x)
+            }
+            Event::Leave | Event::Wake | Event::Heartbeat => return,
+        };
+        if !event.is_null() {
+            let generic = MODIFIERS
+                .iter()
+                .filter(|&&(_, device, _)| output.modifiers & device != 0)
+                .fold(0, |flags, &(_, _, generic)| flags | generic);
+            CGEventSetFlags(event, output.modifiers | generic);
+            CGEventSetIntegerValueField(event, SOURCE_USER_DATA, SOURCE_MARK);
+            CGEventPost(0, event);
+            CFRelease(event);
+        }
+    }
+}
