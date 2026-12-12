@@ -35,6 +35,11 @@ namespace OneKeyboardOneMouse
         private readonly Button removeDisplay = ActionButton("Remove display");
         private readonly Button removeMapping = ActionButton("Remove");
         private readonly Button setMapping = ActionButton("Set mapping");
+        private readonly ComboBox windowsDisplay = Picker("Windows swap display");
+        private readonly ComboBox macDisplay = Picker("Mac swap display");
+        private readonly Button swap = ActionButton("Swap displays");
+        private readonly ListBox priority = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Controller priority" };
+        private readonly Label swapStatus = Caption("", 9f);
         private readonly Dictionary<int, KeyOption> choices = new Dictionary<int, KeyOption>();
 
         private string selected;
@@ -75,6 +80,14 @@ namespace OneKeyboardOneMouse
             ConfigureKeyOptions();
             RefreshDisplays(document.Displays.ContainsKey("brick") ? "brick" : document.Displays.Keys.FirstOrDefault());
             RefreshStatus();
+            if (document.Managed)
+            {
+                RefreshManaged();
+                var refresh = new System.Windows.Forms.Timer { Interval = 1000 };
+                refresh.Tick += delegate { RefreshManaged(); };
+                refresh.Start();
+                FormClosed += delegate { refresh.Dispose(); };
+            }
             Shown += delegate { canvas.Fit(); };
             FormClosing += ConfirmClose;
         }
@@ -153,6 +166,7 @@ namespace OneKeyboardOneMouse
             sidebar.Padding = new Padding(16, 10, 16, 14);
             scroll.Controls.Add(sidebar);
 
+            if (document.Managed) AddManagedControls(sidebar);
             AddRow(sidebar, Heading("Display settings", 13f), 31);
             AddRow(sidebar, displayPicker, 36);
             displayPicker.SelectedIndexChanged += delegate
@@ -218,8 +232,136 @@ namespace OneKeyboardOneMouse
             return scroll;
         }
 
+        private void AddManagedControls(TableLayoutPanel sidebar)
+        {
+            AddRow(sidebar, Heading("Display swap", 13f), 32);
+            AddRow(sidebar, Field("Windows display", windowsDisplay), 54);
+            AddRow(sidebar, Field("Mac display", macDisplay), 54);
+            var swapActions = Row();
+            swapActions.Controls.Add(swap);
+            swap.Click += delegate { ToggleSwap(); };
+            AddRow(sidebar, swapActions, 38);
+            AddRow(sidebar, swapStatus, 34);
+            AddRow(sidebar, Heading("Controller priority", 13f), 32);
+            AddRow(sidebar, priority, 76);
+            var order = Row();
+            foreach (var choice in new[] { new { Text = "Move up", Step = -1 }, new { Text = "Move down", Step = 1 } })
+            {
+                var move = ActionButton(choice.Text);
+                int step = choice.Step;
+                move.Click += delegate
+                {
+                    int i = priority.SelectedIndex, next = i + step;
+                    if (i < 0 || next < 0 || next >= document.Priority.Count) return;
+                    string name = document.Priority[i];
+                    document.Priority.RemoveAt(i);
+                    document.Priority.Insert(next, name);
+                    DrawPriority(name);
+                    Changed();
+                };
+                order.Controls.Add(move);
+            }
+            AddRow(sidebar, order, 40);
+            DrawPriority(null);
+        }
+
+        private bool SwapEnabled
+        {
+            get
+            {
+                object enabled;
+                return document.Swap != null
+                    && (!document.Swap.TryGetValue("enabled", out enabled) || !Object.Equals(enabled, false));
+            }
+        }
+
+        private void RefreshManaged()
+        {
+            try { document.RefreshSnapshot(); }
+            catch (System.IO.IOException) { return; }
+            if (!dirty && document.ReloadChanges()) RefreshDisplays(selected);
+            FillDisplays(windowsDisplay, "windows");
+            FillDisplays(macDisplay, "mac");
+            swap.Text = SwapEnabled ? "Stop swap" : "Swap displays";
+            swap.Enabled = SwapEnabled || (windowsDisplay.SelectedItem != null && macDisplay.SelectedItem != null);
+            windowsDisplay.Enabled = macDisplay.Enabled = !SwapEnabled;
+            string main = document.Snapshot["leader"] as string;
+            swapStatus.Text = SwapEnabled
+                ? (Object.Equals(document.Snapshot["swap_active"], true) ? "Swap running" : "Waiting for both displays")
+                : (main == null ? "No controller available" : "Main device · " + main);
+        }
+
+        private void DrawPriority(string selectedName)
+        {
+            foreach (string name in document.Displays.Keys)
+                if (!document.Priority.Contains(name)) document.Priority.Add(name);
+            document.Priority.RemoveAll(name => !document.Displays.ContainsKey(name));
+            priority.Items.Clear();
+            priority.Items.AddRange(document.Priority.Cast<object>().ToArray());
+            if (selectedName != null) priority.SelectedItem = selectedName;
+        }
+
+        private sealed class MonitorChoice
+        {
+            public string Device, Id, Label;
+            public override string ToString() { return Device + " · " + Label; }
+        }
+
+        private void FillDisplays(ComboBox picker, string platform)
+        {
+            var current = picker.SelectedItem as MonitorChoice;
+            string name = current != null ? current.Device : null;
+            string id = current != null ? current.Id : null;
+            if ((SwapEnabled || current == null) && document.Swap != null)
+            {
+                name = document.Swap[platform] as string;
+                id = document.Swap[platform + "_display"] as string;
+            }
+            var options = new List<MonitorChoice>();
+            foreach (var entry in (Dictionary<string, object>)document.Snapshot["devices"])
+            {
+                if (!document.Displays.ContainsKey(entry.Key)) continue;
+                var device = (Dictionary<string, object>)entry.Value;
+                if (!Object.Equals(device["platform"], platform)) continue;
+                foreach (Dictionary<string, object> display in (object[])device["displays"])
+                    options.Add(new MonitorChoice { Device = entry.Key, Id = (string)display["id"], Label = (string)display["label"] });
+            }
+            var previous = picker.Items.Cast<MonitorChoice>();
+            if (!previous.Select(choice => choice.Device + "\n" + choice.Id).SequenceEqual(options.Select(choice => choice.Device + "\n" + choice.Id)))
+            {
+                picker.Items.Clear();
+                picker.Items.AddRange(options.Cast<object>().ToArray());
+            }
+            var selectedDisplay = picker.Items.Cast<MonitorChoice>().FirstOrDefault(choice => choice.Device == name && choice.Id == id);
+            if (selectedDisplay != null) picker.SelectedItem = selectedDisplay;
+            else if (picker.Items.Count > 0) picker.SelectedIndex = 0;
+        }
+
+        private void ToggleSwap()
+        {
+            var previous = document.Swap;
+            if (SwapEnabled)
+            {
+                document.Swap = new Dictionary<string, object>(previous);
+                document.Swap["enabled"] = false;
+            }
+            else
+            {
+                var w = windowsDisplay.SelectedItem as MonitorChoice;
+                var m = macDisplay.SelectedItem as MonitorChoice;
+                if (w == null || m == null) return;
+                document.Swap = new Dictionary<string, object> {
+                    { "windows", w.Device }, { "windows_display", w.Id },
+                    { "mac", m.Device }, { "mac_display", m.Id }, { "enabled", true },
+                };
+            }
+            if (!SaveLayout()) document.Swap = previous;
+            RefreshManaged();
+        }
+
         private void RefreshDisplays(string desired)
         {
+            if (document.Managed) DrawPriority(priority.SelectedItem as string);
             updating = true;
             displayPicker.Items.Clear();
             displayPicker.Items.AddRange(document.Displays.Keys.Cast<object>().ToArray());
@@ -230,13 +372,14 @@ namespace OneKeyboardOneMouse
 
         private void SelectDisplay(string name)
         {
+            if (name != null && !document.Displays.ContainsKey(name)) name = document.Displays.Keys.FirstOrDefault();
             selected = name;
             updating = true;
             displayPicker.SelectedItem = name;
             updating = false;
             canvas.SelectedName = name;
             canvas.Invalidate();
-            removeDisplay.Enabled = name != null && name != "brick";
+            removeDisplay.Enabled = name != null && name != document.Home;
             keyHelp.Text = name == null ? "Select a display to edit its mappings." : "Applied when controlling " + name + ".";
             RefreshBounds();
             RefreshMappings(null);
@@ -321,7 +464,9 @@ namespace OneKeyboardOneMouse
 
         private void RemoveDisplay()
         {
-            if (selected == null || selected == "brick") return;
+            if (selected == null || selected == document.Home) return;
+            if (document.Swap != null && (Object.Equals(document.Swap["windows"], selected)
+                || Object.Equals(document.Swap["mac"], selected))) document.Swap = null;
             document.Displays.Remove(selected);
             document.Mappings.Remove(selected);
             RefreshDisplays(document.Displays.Keys.FirstOrDefault());
@@ -418,10 +563,12 @@ namespace OneKeyboardOneMouse
             save.Enabled = dirty && error == null;
         }
 
-        private void Save()
+        private void Save() { SaveLayout(); }
+
+        private bool SaveLayout()
         {
             try { document.Save(); }
-            catch (Exception error) { MessageBox.Show(this, error.Message, "Layout could not be saved", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            catch (Exception error) { MessageBox.Show(this, error.Message, "Layout could not be saved", MessageBoxButtons.OK, MessageBoxIcon.Error); return false; }
             dirty = false;
             RefreshStatus();
             bool requested = false;
@@ -433,6 +580,7 @@ namespace OneKeyboardOneMouse
             catch (WaitHandleCannotBeOpenedException) { }
             catch (UnauthorizedAccessException) { }
             status.Text = requested ? "Saved. The controller can apply these changes without reconnecting." : "Saved.";
+            return true;
         }
 
         private void ConfirmClose(object sender, FormClosingEventArgs e)

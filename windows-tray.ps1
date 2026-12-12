@@ -89,17 +89,31 @@ function Edit-File([string] $path) {
 
 function Open-LayoutEditor {
     if (!(Find-Controller)) { Start-Controller }
-    $address = Join-Path $stateDirectory 'layout-editor-url.txt'
+    $editorPath = Join-Path $project 'target\windows-layout-editor.exe'
+    $opened = Get-Process -Name 'windows-layout-editor' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $editorPath -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
+        Select-Object -First 1
+    if ($opened -and (New-Object -ComObject WScript.Shell).AppActivate($opened.Id)) { return }
+    $editor = Get-Item -LiteralPath $editorPath -ErrorAction SilentlyContinue
+    $sources = Get-ChildItem -LiteralPath (Join-Path $project 'windows') -Filter '*.cs'
+    if (!$editor -or ($sources | Where-Object LastWriteTimeUtc -gt $editor.LastWriteTimeUtc)) {
+        & (Join-Path $project 'windows\build-layout-editor.ps1')
+    }
+    $snapshot = Join-Path $stateDirectory 'native-layout.json'
     $deadline = [DateTime]::UtcNow.AddSeconds(3)
-    do {
-        $url = Get-Content -LiteralPath $address -Raw -ErrorAction SilentlyContinue
-        if ($url -match '^http://127\.0\.0\.1:[0-9]+/[a-f0-9]+/$') {
-            Start-Process $url
-            return
-        }
+    while (!(Test-Path -LiteralPath $snapshot) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 125
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw 'The layout editor could not start. See the controller log.'
+    }
+    if (!(Test-Path -LiteralPath $snapshot)) { throw 'The layout editor could not start. See the controller log.' }
+    Start-Process -FilePath $editorPath -ArgumentList ('"{0}"' -f $snapshot)
+}
+
+function Toggle-DisplaySwap {
+    if (!(Find-Controller)) { Start-Controller }
+    $snapshot = Join-Path $stateDirectory 'native-layout.json'
+    $layout = Get-Content -LiteralPath $snapshot -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    if (!$layout.profile.layout.swap) { throw 'Choose your swap displays once in Edit layout and key mappings.' }
+    New-Item -Path (Join-Path $stateDirectory 'native-layout-toggle-swap') -ItemType File -Force | Out-Null
 }
 
 function Open-Ssh([string] $destination) {
@@ -126,6 +140,7 @@ function Add-MenuItem([string] $text, [scriptblock] $action) {
 $startItem = Add-MenuItem 'Start controller' { Start-Controller }
 $stopItem = Add-MenuItem 'Stop controller' { Stop-Controller }
 $restartItem = Add-MenuItem 'Restart controller and reload layout' { Stop-Controller; Start-Controller }
+$null = Add-MenuItem 'Toggle Display Swap' { Toggle-DisplaySwap }
 $null = Add-MenuItem 'Edit layout and key mappings' { Open-LayoutEditor }
 $logItem = Add-MenuItem 'Open controller log' { Edit-File $errorLog }
 $null = $menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))

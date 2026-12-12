@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace OneKeyboardOneMouse
@@ -13,7 +15,13 @@ namespace OneKeyboardOneMouse
         private readonly string path;
         private string original;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
-        private readonly Dictionary<string, object> root;
+        private Dictionary<string, object> root;
+        public Dictionary<string, object> Snapshot { get; private set; }
+        private object version;
+        public readonly List<string> Priority = new List<string>();
+        public Dictionary<string, object> Swap { get; set; }
+        public bool Managed { get { return version != null; } }
+        public string Home { get { return Managed ? (string)Snapshot["home"] : "brick"; } }
 
         public readonly SortedDictionary<string, Rectangle> Displays = new SortedDictionary<string, Rectangle>(StringComparer.Ordinal);
         public readonly Dictionary<string, SortedDictionary<int, int>> Mappings = new Dictionary<string, SortedDictionary<int, int>>(StringComparer.Ordinal);
@@ -22,7 +30,24 @@ namespace OneKeyboardOneMouse
         {
             this.path = Path.GetFullPath(path);
             original = File.ReadAllText(this.path);
-            root = Object(json.DeserializeObject(original), "layout");
+            Snapshot = Object(json.DeserializeObject(original), "layout");
+            LoadSnapshot();
+        }
+
+        private void LoadSnapshot()
+        {
+            Displays.Clear();
+            Mappings.Clear();
+            Priority.Clear();
+            Swap = null;
+            object profile;
+            if (Snapshot.TryGetValue("profile", out profile))
+            {
+                var managed = Object(profile, "profile");
+                version = managed["version"];
+                root = Object(managed["layout"], "layout");
+            }
+            else root = Snapshot;
             object rawDisplays;
             if (!root.TryGetValue("displays", out rawDisplays)) throw new InvalidDataException("The file has no displays section.");
             foreach (var display in Object(rawDisplays, "displays"))
@@ -30,6 +55,11 @@ namespace OneKeyboardOneMouse
                 var rect = Object(display.Value, display.Key);
                 Displays.Add(display.Key, new Rectangle(Integer(rect, "x"), Integer(rect, "y"), Integer(rect, "width"), Integer(rect, "height")));
             }
+            object rawPriority;
+            if (root.TryGetValue("priority", out rawPriority) && rawPriority is object[])
+                Priority.AddRange(((object[])rawPriority).OfType<string>());
+            object rawSwap;
+            if (root.TryGetValue("swap", out rawSwap)) Swap = rawSwap as Dictionary<string, object>;
 
             object rawMappings;
             if (root.TryGetValue("keymap", out rawMappings))
@@ -71,7 +101,8 @@ namespace OneKeyboardOneMouse
 
         public string Validate()
         {
-            if (!Displays.ContainsKey("brick")) return "The layout needs a display named brick for this controller.";
+            if (!Managed && !Displays.ContainsKey("brick")) return "The layout needs a display named brick for this controller.";
+            if (Displays.Count == 0) return "Add a display to the layout.";
             foreach (var display in Displays)
             {
                 Rectangle r = display.Value;
@@ -89,7 +120,7 @@ namespace OneKeyboardOneMouse
         {
             string error = Validate();
             if (error != null) throw new InvalidOperationException(error);
-            if (!String.Equals(File.ReadAllText(path), original, StringComparison.Ordinal))
+            if (!Managed && !String.Equals(File.ReadAllText(path), original, StringComparison.Ordinal))
                 throw new IOException("The layout changed on disk. Reopen the editor to load those changes.");
 
             var displays = new Dictionary<string, object>();
@@ -110,6 +141,13 @@ namespace OneKeyboardOneMouse
             }
             root["displays"] = displays;
             root["keymap"] = mappings;
+            if (Managed)
+            {
+                root["priority"] = Priority.Where(Displays.ContainsKey).Distinct().ToArray();
+                root["swap"] = Swap;
+                SaveShared();
+                return;
+            }
 
             string contents = Pretty(json.Serialize(root));
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -120,6 +158,53 @@ namespace OneKeyboardOneMouse
                 original = contents;
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        public void RefreshSnapshot()
+        {
+            if (Managed) Snapshot = Object(json.DeserializeObject(File.ReadAllText(path)), "editor state");
+        }
+
+        public bool ReloadChanges()
+        {
+            if (!Managed) return false;
+            var latest = Object(Snapshot["profile"], "profile")["version"];
+            if (String.Equals(json.Serialize(latest), json.Serialize(version), StringComparison.Ordinal)) return false;
+            LoadSnapshot();
+            return true;
+        }
+
+        private void SaveShared()
+        {
+            string directory = Path.GetDirectoryName(path);
+            string request = Path.Combine(directory, "native-layout-edit.json");
+            string response = Path.Combine(directory, "native-layout-result.json");
+            string id = Guid.NewGuid().ToString("N");
+            string temporary = request + "." + id + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, json.Serialize(new { id, version, layout = root }), new UTF8Encoding(false));
+                File.Move(temporary, request);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    var reply = Object(json.DeserializeObject(File.ReadAllText(response)), "save result");
+                    if (String.Equals(reply["id"] as string, id, StringComparison.Ordinal))
+                    {
+                        if (reply["error"] is string) throw new InvalidOperationException((string)reply["error"]);
+                        RefreshSnapshot();
+                        version = Object(Snapshot["profile"], "profile")["version"];
+                        return;
+                    }
+                }
+                catch (IOException) {}
+                Thread.Sleep(30);
+            }
+            throw new IOException("OKOM did not respond. Check that the controller is running.");
         }
 
         private static Dictionary<string, object> Object(object value, string name)

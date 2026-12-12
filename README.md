@@ -30,11 +30,11 @@ Run `id` on each device and exchange the two public IDs. On each device, run `pa
 
 ## Display swap
 
-**OKOM Display Swap** shows the selected Windows desktop on one Mac display and the desktop from that Mac display on Windows. Each device has its own display selector. The app shares up to 1920 × 1080 video at 20 frames per second.
+**OKOM Display Swap** shows the selected Windows desktop on one Mac display and the desktop from that Mac display on Windows. Each device has its own display selector. The app targets up to 60 frames per second at 1920 × 1080. Windows targets 30 frames per second when it falls back from Desktop Duplication to screen copying.
 
 Install the Mac preview once with `sh macos/install-screen-swap.sh`. In the layout editor on either computer, select one monitor from each device and click **Swap displays**. Allow Screen & System Audio Recording for OKOM Display Swap if macOS prompts. The preview streams video only.
 
-Move the pointer through the edges shown in **Arrangement**. Keyboard input follows the desktop under the pointer. Press **Esc** on the main device or use **Stop swap** in the editor to restore the regular layout. The selected monitors are saved.
+Move the pointer through the edges shown in **Arrangement**. The cursor and keyboard follow the active desktop. While the Windows desktop is shown on the Mac, hold **Alt** and press **Tab** to pick a window, then release **Alt** to switch. Tapping the Windows key opens the Windows Apps folder on the projected desktop. Use **Toggle Display Swap** in the Windows tray or Mac menu bar to reuse your saved monitors. The keyboard shortcut is **Ctrl+Alt+F10** (**Control+Option+F10** on the Mac). Hold **Esc** on the main device for three-quarters of a second to stop the swap.
 
 The preview uses the `mac` SSH alias over direct Ethernet. Windows needs `screen-swap-connection.json` in the OKOM local app data folder with `wiredAddress` for the Mac Ethernet address and `hostKeyAlias` for its existing trusted IP in SSH `known_hosts`. Both devices need an identical, randomly generated 32-character hexadecimal token in `screen-swap-token` in that folder. These are local settings. The video listener binds to loopback while Display Swap is enabled.
 

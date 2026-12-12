@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreMedia
+import ImageIO
 import Network
 import ScreenCaptureKit
 
@@ -15,12 +16,41 @@ private final class FrameOutput: NSObject, SCStreamOutput {
     let context = CIContext()
     let color = CGColorSpace(name: CGColorSpace.sRGB)!
     let output: (Data) -> Void
-    init(output: @escaping (Data) -> Void) { self.output = output }
+    private let arrow: CIImage?
+    private let hotspot: CGPoint
+    private let pointerLock = NSLock()
+    private var pointer: CGPoint?
+
+    init(output: @escaping (Data) -> Void) {
+        self.output = output
+        let cursor = NSCursor.arrow
+        hotspot = cursor.hotSpot
+        arrow = cursor.image.cgImage(forProposedRect: nil, context: nil, hints: nil).map(CIImage.init(cgImage:))
+    }
+
+    func setPointer(_ position: CGPoint?) {
+        pointerLock.lock()
+        pointer = position
+        pointerLock.unlock()
+    }
+
+    private func addPointer(to image: CIImage) -> CIImage {
+        pointerLock.lock()
+        let position = pointer
+        pointerLock.unlock()
+        guard let position, let arrow else { return image }
+        let scale = 20 / max(arrow.extent.width, arrow.extent.height)
+        let icon = arrow.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let x = image.extent.width * position.x - hotspot.x
+        let y = image.extent.height * position.y - icon.extent.height + hotspot.y
+        return icon.transformed(by: CGAffineTransform(translationX: x, y: y))
+            .composited(over: image).cropped(to: image.extent)
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .screen, let pixelBuffer = sampleBuffer.imageBuffer else { return }
-        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        let image = addPointer(to: CIImage(cvPixelBuffer: pixelBuffer))
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         guard let jpeg = context.jpegRepresentation(of: image, colorSpace: color, options: [quality: 0.90]),
               !jpeg.isEmpty, jpeg.count <= maxFrameBytes else { return }
@@ -41,7 +71,10 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let start = NSButton(title: "Start Swap", target: nil, action: nil)
     private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
     private let view = NSImageView()
-    private let captureQueue = DispatchQueue(label: "okom.capture")
+    private let captureQueue = DispatchQueue(label: "okom.capture", qos: .userInteractive)
+    private let decodeQueue = DispatchQueue(label: "okom.decode", qos: .userInteractive)
+    private var pendingDecode: Data?
+    private var decoding = false
     private var chooser: NSWindow?
     private var viewer: SwapViewer?
     private var listener: NWListener?
@@ -55,9 +88,15 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var displayLease: Timer?
     private var requestTimer: Timer?
     private var request: Request?
+    private var managedSession = CommandLine.arguments.contains("--managed")
     private var lastPermissionAttempt: Request?
     private var capturedArea: [String: Int]?
+    private var incomingVideoSize: (width: Int, height: Int)?
     private var nextInputLease = Date.distantPast
+    private var cursorTimer: Timer?
+    private var cursorHidden = false
+    private var pointerOnVideo = false
+    private var commandReleased = Date.distantPast
     private let state = ProcessInfo.processInfo.environment["OKOM_STATE"].map {
         URL(fileURLWithPath: $0, isDirectory: true)
     } ?? FileManager.default.homeDirectoryForCurrentUser
@@ -94,7 +133,7 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         chooser = window
         window.center()
         pollRequest()
-        if request == nil {
+        if request == nil && !managedSession {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -131,6 +170,7 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }()
         if current != request {
             let wasManaged = request != nil
+            if current != nil { managedSession = true }
             request = current
             if wasManaged || current != nil { end("Display swap settings updated.") }
             lastPermissionAttempt = nil
@@ -153,7 +193,7 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard CGPreflightScreenCaptureAccess() || (prompt && CGRequestScreenCaptureAccess()) else {
             status.stringValue = "Allow OKOM Display Swap in Screen & System Audio Recording, then reopen it."
             if prompt {
-                chooser?.makeKeyAndOrderFront(nil)
+                if !managedSession { chooser?.makeKeyAndOrderFront(nil) }
                 NSApp.activate(ignoringOtherApps: true)
             }
             return
@@ -166,6 +206,7 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         do {
             let parameters = NWParameters.tcp
+            (parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.noDelay = true
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
             let listener = try NWListener(using: parameters)
             self.listener = listener
@@ -224,10 +265,10 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let scale = min(1, 1920.0 / Double(display.width), 1080.0 / Double(display.height))
             config.width = Int(Double(display.width) * scale)
             config.height = Int(Double(display.height) * scale)
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
             config.queueDepth = 3
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.showsCursor = request?.show_cursor ?? false
+            config.showsCursor = false
             let output = FrameOutput { [weak self] frame in
                 Task { @MainActor in self?.offer(frame, current: current) }
             }
@@ -259,7 +300,7 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = SwapViewer(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
         window.setFrame(screen.frame, display: false)
         window.backgroundColor = .black
-        window.level = .floating
+        window.level = request != nil ? .popUpMenu : .floating
         window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         window.isReleasedWhenClosed = false
         window.ignoresMouseEvents = true
@@ -268,7 +309,44 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewer = window
         chooser?.orderOut(nil)
         window.orderFrontRegardless()
+        if request != nil {
+            let frame = screen.frame
+            cursorTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.updateCursor(in: frame) }
+            }
+        }
         status.stringValue = "Swap running. Use F12 on BRICK to switch control, or Esc to stop."
+    }
+
+    private func updateCursor(in frame: CGRect) {
+        guard let request, let viewer else { return }
+        // The host's chooser is part of the Mac video, so shield the local
+        // Windows picture while the native chooser is visible or fading out.
+        let commandHeld = CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand)
+        if commandHeld { commandReleased = Date().addingTimeInterval(0.25) }
+        let level: NSWindow.Level = commandHeld || Date() < commandReleased ? .screenSaver : .popUpMenu
+        if viewer.level != level {
+            viewer.level = level
+            viewer.orderFrontRegardless()
+        }
+        let position = NSEvent.mouseLocation
+        let onDisplay = frame.contains(position)
+        if request.show_cursor,
+           let mode = try? String(contentsOf: state.appendingPathComponent("screen-swap-cursor"), encoding: .utf8) {
+            pointerOnVideo = mode == "video"
+        }
+        let onVideo = request.show_cursor && onDisplay && pointerOnVideo
+        frameOutput?.setPointer(onVideo ? CGPoint(
+            x: (position.x - frame.minX) / frame.width,
+            y: (position.y - frame.minY) / frame.height
+        ) : nil)
+        setCursorHidden(onDisplay && (!request.show_cursor || onVideo))
+    }
+
+    private func setCursorHidden(_ hidden: Bool) {
+        guard cursorHidden != hidden else { return }
+        if hidden { NSCursor.hide() } else { NSCursor.unhide() }
+        cursorHidden = hidden
     }
 
     private func startDisplayLease(_ display: CGDirectDisplayID) throws {
@@ -282,17 +360,25 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         displayLease = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.displayLease != nil else { return }
-                do { try data.write(to: self.leaseURL, options: .atomic) }
+                do {
+                    try data.write(to: self.leaseURL, options: .atomic)
+                    try self.renewInputMapping()
+                }
                 catch { self.end("Could not update the selected display for mouse input.") }
             }
         }
     }
 
     private func releaseDisplayLease() {
+        cursorTimer?.invalidate()
+        cursorTimer = nil
+        setCursorHidden(false)
+        pointerOnVideo = false
         guard let displayLease else { return }
         displayLease.invalidate()
         self.displayLease = nil
         capturedArea = nil
+        incomingVideoSize = nil
         try? FileManager.default.removeItem(at: leaseURL)
         try? FileManager.default.removeItem(at: inputURL)
     }
@@ -336,25 +422,61 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { @MainActor in
                 guard let self, self.session == current else { return }
                 guard let data, data.count == count else { self.peerEnded(current); return }
-                let image = NSImage(data: data)
-                self.view.image = image
-                if let image { self.updateInputMapping(image) }
+                self.pendingDecode = data
                 self.readHeader(current)
+                self.decodeLatest(current)
+            }
+        }
+    }
+
+    // Keep draining the socket while ImageIO decodes. A newer complete JPEG
+    // replaces the waiting one, so slow painting cannot build a decode queue.
+    private func decodeLatest(_ current: UUID) {
+        guard !decoding, let data = pendingDecode else { return }
+        pendingDecode = nil
+        decoding = true
+        decodeQueue.async { [weak self] in
+            let image: CGImage? = autoreleasepool {
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                      let width = info[kCGImagePropertyPixelWidth] as? Int, (1...1920).contains(width),
+                      let height = info[kCGImagePropertyPixelHeight] as? Int, (1...1080).contains(height)
+                else { return nil }
+                let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                return CGImageSourceCreateImageAtIndex(source, 0, options)
+            }
+            DispatchQueue.main.async {
+                guard let self, self.session == current else { return }
+                self.decoding = false
+                guard let image else { self.end("Received an invalid display image."); return }
+                self.decodeLatest(current)
+                let frame = NSImage(cgImage: image, size: .zero)
+                self.view.image = frame
+                self.updateInputMapping(frame)
             }
         }
     }
 
     private func updateInputMapping(_ image: NSImage) {
-        guard let request, let area = capturedArea, let pixels = image.representations.first,
+        guard request != nil, let pixels = image.representations.first else { return }
+        let width = pixels.pixelsWide, height = pixels.pixelsHigh
+        if incomingVideoSize?.width != width || incomingVideoSize?.height != height {
+            incomingVideoSize = (width, height)
+            nextInputLease = .distantPast
+        }
+        do { try renewInputMapping() }
+        catch { end("Could not update the input mapping.") }
+    }
+
+    private func renewInputMapping() throws {
+        guard let request, let area = capturedArea, let size = incomingVideoSize,
               Date() >= nextInputLease else { return }
-        do {
-            let mapping: [String: Any] = [
-                "peer": request.peer, "display": area, "integrated": true,
-                "image_width": pixels.pixelsWide, "image_height": pixels.pixelsHigh,
-            ]
-            try JSONSerialization.data(withJSONObject: mapping).write(to: inputURL, options: .atomic)
-            nextInputLease = Date().addingTimeInterval(1)
-        } catch { end("Could not update the input mapping.") }
+        let mapping: [String: Any] = [
+            "peer": request.peer, "display": area, "integrated": true,
+            "image_width": size.width, "image_height": size.height,
+        ]
+        try JSONSerialization.data(withJSONObject: mapping).write(to: inputURL, options: .atomic)
+        nextInputLease = Date().addingTimeInterval(0.8)
     }
 
     private func peerEnded(_ current: UUID) {
@@ -375,6 +497,8 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         frameOutput = nil
         latest = nil
         sending = false
+        pendingDecode = nil
+        decoding = false
         viewer?.orderOut(nil)
         viewer = nil
         view.image = nil
@@ -382,7 +506,7 @@ private final class SwapApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         start.isEnabled = !displays.isEmpty
         stopButton.isEnabled = false
         status.stringValue = message
-        if request == nil { chooser?.makeKeyAndOrderFront(nil) }
+        if request == nil && !managedSession { chooser?.makeKeyAndOrderFront(nil) }
     }
 
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }

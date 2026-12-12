@@ -9,7 +9,7 @@ mod swap;
 mod wake;
 
 use anyhow::{Context, Result, bail};
-use std::{fs, path::Path};
+use std::path::Path;
 
 const HELP: &str = "one-keyboard-one-mouse
   id                                  Show this device's pairing ID
@@ -76,19 +76,13 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&platform::bounds()?)?);
         }
         "layout" => {
-            let url = fs::read_to_string(state.join("layout-editor-url.txt"))
-                .context("start OKOM to open its layout editor")?;
-            if !url.starts_with("http://127.0.0.1:") {
-                bail!("invalid local editor address");
-            }
             #[cfg(windows)]
-            std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", &url])
-                .spawn()?;
+            std::process::Command::new("target/windows-layout-editor.exe")
+                .arg(state.join("native-layout.json"))
+                .spawn()
+                .context("open the layout editor from the Windows tray to build it")?;
             #[cfg(target_os = "macos")]
-            std::process::Command::new("/usr/bin/open")
-                .arg(url)
-                .spawn()?;
+            platform::run_layout_editor(&state)?;
         }
         "run" => {
             let mut headless = false;
@@ -141,7 +135,7 @@ async fn main() -> Result<()> {
                 None
             };
             if let Some(shared) = &shared {
-                editor::start(&state, shared.clone(), links.clone()).await?;
+                editor::start(&state, shared.clone(), links.clone());
                 swap::manage(
                     &state,
                     std::env::current_dir()?,
@@ -165,6 +159,7 @@ async fn main() -> Result<()> {
                         wake::Packets::load(&state)?,
                         swap::watch_view(&state),
                         shared.clone(),
+                        swap::publish_cursor(&state),
                     ))
                 })
                 .transpose()?;

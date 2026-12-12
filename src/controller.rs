@@ -1,5 +1,5 @@
 use crate::{
-    input::{Button, Event, F12, Physical, Rect},
+    input::{Button, Event, F12, Physical, Position, Rect},
     network::Links,
     platform,
     swap::SwapView,
@@ -191,12 +191,72 @@ pub struct Controller {
     swap_changes: watch::Receiver<Option<SwapView>>,
     swap: Option<SwapRouting>,
     election: Option<crate::shared::Shared>,
+    cursor_on_video: watch::Sender<bool>,
+    shortcut_modifiers: u8,
+    eat_swap_shortcut: bool,
+    escape_hold: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct SwapRouting {
     view: SwapView,
     control_peer: bool,
     entered: bool,
+}
+
+impl SwapRouting {
+    fn crossing(
+        &self,
+        layout: &Layout,
+        home: &str,
+        (x, y): (i32, i32),
+        (dx, dy): (i32, i32),
+    ) -> Option<(Position, (i32, i32))> {
+        let display = self.view.display;
+        // A hook can report a proposal beyond the last pixel. Check its origin
+        // too, including when the local desktop is on video and entered is false.
+        if !self.view.integrated
+            || !(self.entered
+                || display.contains(x, y)
+                || display.contains(x.saturating_sub(dx), y.saturating_sub(dy)))
+        {
+            return None;
+        }
+        let peer = self.view.peer.as_str();
+        let image = self.view.image_rect();
+        let (from, to, source, destination) = if self.control_peer {
+            (home, peer, image, display)
+        } else {
+            (peer, home, display, image)
+        };
+        let origin = layout.displays[from];
+        let (px, py) = origin.project(source.normalize(x, y));
+        // A physical push against a clipped Windows cursor can have zero
+        // displacement, e.g. after releasing a modifier at the edge. Don't
+        // infer a push from parallel motion or a key-triggered position sync.
+        let clipped = (dx, dy) == (0, 0) && display.contains(x, y);
+        let outward = |p: i32, d: i32, start: i32, size: i32| {
+            if p <= start && (d < 0 || clipped) {
+                -1
+            } else if p >= start + size - 1 && (d > 0 || clipped) {
+                1
+            } else {
+                0
+            }
+        };
+        let ex = outward(x, dx, source.x, source.width);
+        let ey = outward(y, dy, source.y, source.height);
+        let (_, nx, ny) = layout.neighbor(from, px, py, ex, ey, |name| name == to)?;
+        let target = layout.displays[to];
+        let (mut lx, mut ly) = destination.project(target.normalize(nx, ny));
+        // Land just inside the receiving edge so a repeated coordinate
+        // immediately after the warp cannot send us straight back.
+        if target.x >= origin.x + origin.width || target.x + target.width <= origin.x {
+            lx += ex * 2.min((destination.width - 1) / 2);
+        } else {
+            ly += ey * 2.min((destination.height - 1) / 2);
+        }
+        Some((destination.normalize(lx, ly), (lx, ly)))
+    }
 }
 
 impl Controller {
@@ -208,6 +268,7 @@ impl Controller {
         wake_packets: Packets,
         swap_changes: watch::Receiver<Option<SwapView>>,
         election: Option<crate::shared::Shared>,
+        cursor_on_video: watch::Sender<bool>,
     ) -> Self {
         let layout = layout_changes.borrow().clone();
         Self {
@@ -226,6 +287,10 @@ impl Controller {
             swap_changes,
             swap: None,
             election,
+            cursor_on_video,
+            shortcut_modifiers: 0,
+            eat_swap_shortcut: false,
+            escape_hold: None,
         }
     }
 
@@ -234,6 +299,7 @@ impl Controller {
     }
 
     pub fn reset(&mut self) {
+        self.cancel_escape_hold();
         self.leave_swapped_peer();
         if self.remote() {
             self.links.send(&self.current, Event::Leave);
@@ -242,12 +308,101 @@ impl Controller {
     }
 
     pub fn handle(&mut self, physical: Physical) -> bool {
+        let suppress = self.route_physical(physical);
+        let on_video = self
+            .swap
+            .as_ref()
+            .is_some_and(|swap| swap.view.integrated && !swap.control_peer);
+        self.cursor_on_video.send_if_modified(|previous| {
+            let changed = *previous != on_video;
+            *previous = on_video;
+            changed
+        });
+        suppress
+    }
+
+    #[cfg(windows)]
+    pub fn quiet_window_switching(&self, injected: bool) -> bool {
+        if injected {
+            return self
+                .swap_changes
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| view.integrated);
+        }
+        self.swap.as_ref().is_some_and(|swap| {
+            swap.view.integrated
+                && !swap.control_peer
+                && platform::cursor_position()
+                    .is_some_and(|(x, y)| swap.view.display.contains(x, y))
+        })
+    }
+
+    fn swap_shortcut(&mut self, physical: &Physical) -> bool {
+        if let Physical::CaptureLost = physical {
+            self.shortcut_modifiers = 0;
+            self.eat_swap_shortcut = false;
+        }
+        let (Some(shared), Physical::Key { code, down }) = (&self.election, physical) else {
+            return false;
+        };
+        let (code, down) = (*code, *down);
+        let bit = match code {
+            224 => 1,
+            228 => 2,
+            226 => 4,
+            230 => 8,
+            _ => 0,
+        };
+        if down {
+            self.shortcut_modifiers |= bit;
+        } else {
+            self.shortcut_modifiers &= !bit;
+        }
+        if code != 67 {
+            return false;
+        } // USB HID F10.
+        if !down {
+            return std::mem::take(&mut self.eat_swap_shortcut);
+        }
+        if self.eat_swap_shortcut {
+            return true;
+        }
+        if self.shortcut_modifiers & 3 == 0 || self.shortcut_modifiers & 12 == 0 {
+            return false;
+        }
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(error) = shared.set_swap(None) {
+                eprintln!("toggling display swap: {error:#}");
+            }
+        });
+        self.eat_swap_shortcut = true;
+        true
+    }
+
+    fn route_physical(&mut self, physical: Physical) -> bool {
+        if matches!(
+            physical,
+            Physical::Key {
+                code: 41,
+                down: false
+            }
+        ) {
+            self.cancel_escape_hold();
+        }
+        if self.swap_shortcut(&physical) {
+            return true;
+        }
         if self
             .election
             .as_ref()
             .is_some_and(|shared| shared.leader(&self.links).as_deref() != Some(self.home.as_str()))
         {
             self.reset();
+            if self.swap.take().is_some() {
+                self.swap_changes.mark_changed();
+            }
             self.keys.clear();
             self.buttons.clear();
             self.eat_f12_up = false;
@@ -283,10 +438,19 @@ impl Controller {
             self.reset();
         }
         if self.swap.is_some() {
+            if let Physical::Key { code: 41, down } = physical {
+                if self.swap.as_ref().is_some_and(|swap| !swap.view.integrated) {
+                    // The standalone Windows viewer monitors the physical Escape key itself.
+                    return false;
+                }
+                if down {
+                    self.start_escape_hold();
+                }
+            }
             match physical {
                 Physical::Motion { x, y, dx, dy } => {
                     self.track_wake(dx);
-                    return self.swapped_motion(x, y, dx, dy);
+                    return self.swapped_motion(x, y, Some((dx, dy)));
                 }
                 Physical::Key { code: F12, down } => {
                     if down && !self.eat_f12_up {
@@ -298,36 +462,6 @@ impl Controller {
                     self.eat_f12_up = down;
                     return true;
                 }
-                Physical::Key {
-                    code: 41,
-                    down: true,
-                } => {
-                    if let Some(shared) = self
-                        .election
-                        .as_ref()
-                        .filter(|_| self.swap.as_ref().is_some_and(|swap| swap.view.integrated))
-                    {
-                        let profile = shared.profile();
-                        if profile
-                            .layout
-                            .swap
-                            .as_ref()
-                            .is_some_and(|swap| swap.enabled)
-                        {
-                            let shared = shared.clone();
-                            tokio::spawn(async move {
-                                let mut layout = (*profile.layout).clone();
-                                if let Some(swap) = &mut layout.swap {
-                                    swap.enabled = false;
-                                }
-                                if let Err(error) = shared.save(profile.version, layout) {
-                                    eprintln!("stopping display swap: {error:#}");
-                                }
-                            });
-                        }
-                    }
-                    return false;
-                }
                 _ => {
                     if self
                         .swap
@@ -335,7 +469,7 @@ impl Controller {
                         .is_some_and(|swap| swap.control_peer && !swap.entered)
                         && let Some((x, y)) = platform::cursor_position()
                     {
-                        self.swapped_motion(x, y, 0, 0);
+                        self.swapped_motion(x, y, None);
                     }
                 }
             }
@@ -391,6 +525,39 @@ impl Controller {
             Physical::Scroll { x, y } => Event::Scroll { x, y },
         };
         self.forward(event)
+    }
+
+    fn start_escape_hold(&mut self) {
+        if self.escape_hold.is_some() {
+            return;
+        }
+        let Some(shared) = self.election.clone() else {
+            return;
+        };
+        let links = self.links.clone();
+        let original_view = self.swap_changes.borrow().clone();
+        let mut view = self.swap_changes.clone();
+        view.borrow_and_update();
+        let selection = shared.profile().layout.swap.clone();
+        self.escape_hold = Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = view.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+            }
+            if *view.borrow() == original_view
+                && shared.leader(&links).as_deref() == Some(shared.home())
+                && shared.profile().layout.swap == selection
+                && let Err(error) = shared.set_swap(Some(false))
+            {
+                eprintln!("stopping display swap: {error:#}");
+            }
+        }));
+    }
+
+    fn cancel_escape_hold(&mut self) {
+        if let Some(task) = self.escape_hold.take() {
+            task.abort();
+        }
     }
 
     fn map_key(&self, code: u16) -> u16 {
@@ -490,60 +657,26 @@ impl Controller {
         }
     }
 
-    fn swapped_motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+    fn swapped_motion(&mut self, x: i32, y: i32, delta: Option<(i32, i32)>) -> bool {
         let Some(swap) = &self.swap else { return false };
+        // Repeated proposals may both be outside the desktop after a drag or
+        // modifier release. The real cursor remains at the last native pixel.
+        let (x, y) = self.native.clamp(x, y);
         let view = &swap.view;
-        let region = if swap.control_peer {
-            view.image_rect()
-        } else {
-            view.display
-        };
-        if view.integrated
-            && self.keys.is_empty()
+        if self.keys.is_empty()
             && self.buttons.is_empty()
-            && (view.display.contains(x, y) || swap.entered)
+            && let Some(delta) = delta
+            && let Some((position, landing)) =
+                swap.crossing(&self.layout, &self.home, (x, y), delta)
         {
-            let (from, to) = if swap.control_peer {
-                (&self.home, &view.peer)
-            } else {
-                (&view.peer, &self.home)
-            };
-            let from_rect = self.layout.displays[from];
-            let (px, py) = from_rect.project(region.normalize(x, y));
-            let edge_dx = if x <= region.x {
-                dx.min(0)
-            } else if x >= region.x + region.width - 1 {
-                dx.max(0)
-            } else {
-                0
-            };
-            let edge_dy = if y <= region.y {
-                dy.min(0)
-            } else if y >= region.y + region.height - 1 {
-                dy.max(0)
-            } else {
-                0
-            };
-            if let Some((_, nx, ny)) =
-                self.layout
-                    .neighbor(from, px, py, edge_dx, edge_dy, |name| name == to)
-            {
-                let position = self.layout.displays[to].normalize(nx, ny);
-                let destination = if swap.control_peer {
-                    view.display
-                } else {
-                    view.image_rect()
-                };
-                let peer_mode = !swap.control_peer;
-                self.leave_swapped_peer();
-                let swap = self.swap.as_mut().unwrap();
-                swap.control_peer = peer_mode;
-                if peer_mode {
-                    swap.entered = self.links.send(&swap.view.peer, Event::Enter(position));
-                }
-                platform::warp(destination.project(position));
-                return true;
+            self.leave_swapped_peer();
+            let swap = self.swap.as_mut().unwrap();
+            swap.control_peer = !swap.control_peer;
+            if swap.control_peer {
+                swap.entered = self.links.send(&swap.view.peer, Event::Enter(position));
             }
+            platform::warp(landing);
+            return true;
         }
         if !swap.control_peer
             || (!view.display.contains(x, y) && (self.buttons.is_empty() || !swap.entered))
@@ -551,7 +684,7 @@ impl Controller {
             self.leave_swapped_peer();
             return false;
         }
-        let position = region.normalize(x, y);
+        let position = view.image_rect().normalize(x, y);
         let swap = self.swap.as_mut().unwrap();
         let event = if swap.entered {
             Event::Move(position)
@@ -592,6 +725,59 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         changed.unwrap().unwrap();
         assert_eq!(reload.borrow().displays["brick"].x, 50);
+    }
+
+    #[test]
+    fn swapped_vertical_edges_accept_fast_and_clipped_moves_without_bouncing() {
+        let layout = Layout::parse(
+            br#"{"displays":{
+                "BRICK":{"x":1013,"y":469,"width":1920,"height":1080},
+                "mac":{"x":1013,"y":-611,"width":1920,"height":1080}
+            }}"#,
+            "BRICK",
+        )
+        .unwrap();
+        let display = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut swap = SwapRouting {
+            view: SwapView {
+                peer: "mac".into(),
+                display,
+                image_width: 1920,
+                image_height: 1080,
+                integrated: true,
+            },
+            control_peer: false,
+            entered: false,
+        };
+
+        // Windows is shown on the upper panel. Push down to reach the Mac.
+        for (y, dy) in [(1088, 20), (1079, 1), (1079, 0)] {
+            let (position, landing) = swap.crossing(&layout, "BRICK", (700, y), (0, dy)).unwrap();
+            assert_eq!(landing, (700, 2));
+            assert_eq!(display.project(position), landing);
+        }
+        for (point, delta) in [
+            ((700, 1079), (1, 0)),  // sliding along the edge
+            ((700, 1079), (0, -1)), // moving inward
+            ((700, 1200), (0, 1)),  // motion on another monitor
+            ((700, 1077), (0, 0)),  // just landed
+        ] {
+            assert!(swap.crossing(&layout, "BRICK", point, delta).is_none());
+        }
+
+        swap.control_peer = true;
+        swap.entered = true;
+        assert!(swap.crossing(&layout, "BRICK", (700, 2), (0, 0)).is_none());
+        for (y, dy) in [(-8, -20), (0, -1), (0, 0)] {
+            let (position, landing) = swap.crossing(&layout, "BRICK", (700, y), (0, dy)).unwrap();
+            assert_eq!(landing, (700, 1077));
+            assert_eq!(display.project(position), landing);
+        }
     }
 
     #[test]

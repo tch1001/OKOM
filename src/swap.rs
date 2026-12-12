@@ -88,6 +88,28 @@ pub fn view_active(state: &Path) -> bool {
     read_view(&state.join("screen-swap-input.json")).is_some_and(|view| view.integrated)
 }
 
+pub fn publish_cursor(state: &Path) -> watch::Sender<bool> {
+    let path = state.join("screen-swap-cursor");
+    let temporary = path.with_extension("tmp");
+    let (sender, mut receiver) = watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            let video = *receiver.borrow_and_update();
+            let mode = if video { "video" } else { "local" };
+            if let Err(error) =
+                fs::write(&temporary, mode).and_then(|()| fs::rename(&temporary, &path))
+            {
+                eprintln!("updating swap cursor: {error}");
+            }
+            if receiver.changed().await.is_err() {
+                let _ = fs::remove_file(path);
+                return;
+            }
+        }
+    });
+    sender
+}
+
 pub fn watch_view(state: &Path) -> watch::Receiver<Option<SwapView>> {
     let path = state.join("screen-swap-input.json");
     let (sender, receiver) = watch::channel(None);
@@ -216,6 +238,7 @@ fn launch_helper(_: &Path) -> std::io::Result<()> {
     Command::new("/usr/bin/open")
         .arg("-g")
         .arg(application)
+        .args(["--args", "--managed"])
         .spawn()?;
     Ok(())
 }

@@ -157,6 +157,25 @@ impl Shared {
         Ok(())
     }
 
+    pub fn set_swap(&self, enabled: Option<bool>) -> Result<()> {
+        loop {
+            let profile = self.profile();
+            let mut layout = (*profile.layout).clone();
+            let swap = layout
+                .swap
+                .as_mut()
+                .context("choose monitors in the layout editor first")?;
+            let desired = enabled.unwrap_or(!swap.enabled);
+            if swap.enabled == desired {
+                return Ok(());
+            }
+            swap.enabled = desired;
+            if self.save(profile.version, layout)?.is_some() {
+                return Ok(());
+            }
+        }
+    }
+
     fn persist(&self, profile: Arc<Profile>) -> Result<()> {
         profile.layout.validate("")?;
         let bytes = serde_json::to_vec_pretty(profile.as_ref())?;

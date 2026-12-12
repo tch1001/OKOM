@@ -12,6 +12,7 @@ type TapCallback = unsafe extern "C" fn(Object, u32, Object, Object) -> Object;
 unsafe extern "C" {
     fn okom_is_menu_bar_bundle() -> bool;
     fn okom_run_menu_bar(start_at_login: bool);
+    fn okom_run_layout(state: *const std::ffi::c_char);
 }
 
 pub fn is_menu_bar_bundle() -> bool {
@@ -20,6 +21,12 @@ pub fn is_menu_bar_bundle() -> bool {
 
 pub fn run_menu_bar(start_at_login: bool) {
     unsafe { okom_run_menu_bar(start_at_login) }
+}
+
+pub fn run_layout_editor(state: &std::path::Path) -> Result<()> {
+    let path = std::ffi::CString::new(state.as_os_str().as_encoded_bytes())?;
+    unsafe { okom_run_layout(path.as_ptr()) };
+    Ok(())
 }
 
 #[repr(C)]

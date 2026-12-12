@@ -2064,11 +2064,7 @@ name = "one-keyboard-one-mouse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "cc",
- "http-body-util",
- "hyper",
- "hyper-util",
  "iroh",
  "serde",
  "serde_json",

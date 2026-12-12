@@ -33,7 +33,7 @@ if [ -e "$app" ]; then
         printf '%s\n' "The name is already used by another app at $app" >&2
         exit 1
     fi
-    if /usr/bin/pgrep -f "^${app}/Contents/MacOS/one-keyboard-one-mouse" >/dev/null; then
+    if /usr/bin/pgrep -f "^${app}/Contents/MacOS/one-keyboard-one-mouse( --start-at-login| run( .*)?)?$" >/dev/null; then
         printf '%s\n' 'Quit One Keyboard One Mouse from its menu before installing an update.' >&2
         exit 1
     fi
@@ -45,7 +45,7 @@ if ! mv "$staging/One Keyboard One Mouse.app" "$app"; then
 fi
 
 if [ "${1:-}" = '--login' ]; then
-    /usr/bin/open -g "$app" --args --start-at-login
+    /usr/bin/open -g -n "$app" --args --start-at-login
 else
-    /usr/bin/open -g "$app"
+    /usr/bin/open -g -n "$app"
 fi

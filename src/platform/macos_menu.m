@@ -4,6 +4,8 @@
 #include <signal.h>
 #include <stdbool.h>
 
+void okom_show_layout(NSURL *state);
+
 static NSString *const BundleID = @"com.github.tch1001.okom";
 static NSString *const ReceiverPreference = @"StartReceiverAutomatically";
 
@@ -67,6 +69,7 @@ static NSString *const ReceiverPreference = @"StartReceiverAutomatically";
     [menu addItem:NSMenuItem.separatorItem];
     [self add:@"Open Project Folder" to:menu action:@selector(openProject:)];
     [self add:@"Open Receiver Log" to:menu action:@selector(openLog:)];
+    [self add:@"Toggle Display Swap" to:menu action:@selector(toggleSwap:)];
     [self add:@"Edit Layout and Key Mappings" to:menu action:@selector(openLayout:)];
     [self add:@"Accessibility Settings" to:menu action:@selector(openAccessibility:)];
     self.loginItem = [self add:@"Start at Login" to:menu action:@selector(toggleLogin:)];
@@ -277,18 +280,29 @@ static NSString *const ReceiverPreference = @"StartReceiverAutomatically";
 - (void)openProject:(id)sender { [NSWorkspace.sharedWorkspace openURL:self.project]; }
 
 - (void)openLayout:(id)sender {
-    NSURL *address = [self.state URLByAppendingPathComponent:@"layout-editor-url.txt"];
-    NSString *contents = [NSString stringWithContentsOfURL:address encoding:NSUTF8StringEncoding error:NULL];
-    NSURL *url = contents ? [NSURL URLWithString:contents] : nil;
-    if ([url.scheme isEqualToString:@"http"] && [url.host isEqualToString:@"127.0.0.1"]) {
-        [NSWorkspace.sharedWorkspace openURL:url];
+    NSURL *layout = [self.state URLByAppendingPathComponent:@"native-layout.json"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:layout.path]) [self start:sender];
+    okom_show_layout(self.state);
+}
+
+- (void)toggleSwap:(id)sender {
+    NSURL *layout = [self.state URLByAppendingPathComponent:@"native-layout.json"];
+    NSData *data = [NSData dataWithContentsOfURL:layout];
+    NSDictionary *snapshot = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![snapshot[@"profile"][@"layout"][@"swap"] isKindOfClass:NSDictionary.class]) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Choose your swap displays first";
+        alert.informativeText = @"Open Edit Layout and Key Mappings once to select which displays to swap.";
+        [alert runModal];
         return;
     }
-    [self start:sender];
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = @"The layout editor is starting";
-    alert.informativeText = @"Open the layout again once OKOM is running. If the menu shows an Accessibility warning, allow OKOM under Privacy & Security.";
-    [alert runModal];
+    if (!self.receiver.running && self.legacyReceivers.count == 0) [self start:sender];
+    NSURL *command = [self.state URLByAppendingPathComponent:@"native-layout-toggle-swap"];
+    NSError *error = nil;
+    if (![[NSData data] writeToURL:command options:NSDataWritingAtomic error:&error]) {
+        NSAlert *alert = [NSAlert alertWithError:error];
+        [alert runModal];
+    }
 }
 
 - (void)openLog:(id)sender {

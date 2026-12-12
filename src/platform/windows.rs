@@ -21,10 +21,67 @@ use windows_sys::Win32::{
 };
 
 const OKOM_KEY_MARK: usize = 0x4f4b4f4d;
+const START_REPLAY_MARK: usize = 0x4f4b5354;
 
 thread_local! {
     static CONTROL: RefCell<Option<Controller>> = const { RefCell::new(None) };
     static PREVIOUS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static WINDOW_SWITCH: RefCell<Option<tokio::sync::watch::Sender<WindowSwitch>>> = const { RefCell::new(None) };
+    static SWITCH_CHORD: Cell<SwitchChord> = const { Cell::new(SwitchChord { id: 0, steps: 0, tab: false, cancel: false }) };
+    static START_KEY: Cell<u16> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct WindowSwitch {
+    id: u64,
+    steps: i32,
+    action: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct SwitchChord {
+    id: u64,
+    steps: i32,
+    tab: bool,
+    cancel: bool,
+}
+
+fn start_window_switch() {
+    let Ok(state) = crate::config::state_dir() else {
+        return;
+    };
+    let path = state.join("screen-swap-switcher.json");
+    let temporary = path.with_extension("tmp");
+    let (sender, mut receiver) = tokio::sync::watch::channel(WindowSwitch {
+        id: 0,
+        steps: 0,
+        action: "cancel",
+    });
+    WINDOW_SWITCH.set(Some(sender));
+    tokio::spawn(async move {
+        loop {
+            let request = *receiver.borrow_and_update();
+            if let Ok(data) = serde_json::to_vec(&request) {
+                let _ = std::fs::write(&temporary, data)
+                    .and_then(|()| std::fs::rename(&temporary, &path));
+            }
+            if receiver.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn publish_switch(chord: SwitchChord, action: &'static str) {
+    WINDOW_SWITCH.with_borrow(|sender| {
+        if let Some(sender) = sender {
+            sender.send_replace(WindowSwitch {
+                id: chord.id,
+                steps: chord.steps,
+                action,
+            });
+        }
+    });
 }
 static OUTPUT_DESKTOP: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
 
@@ -91,6 +148,7 @@ pub fn bounds() -> Result<Rect> {
 }
 
 pub fn run_capture(controller: Controller) -> Result<()> {
+    start_window_switch();
     let mut cursor = POINT { x: 0, y: 0 };
     unsafe {
         GetCursorPos(&mut cursor);
@@ -153,17 +211,111 @@ fn is_capturable_key(event: &KBDLLHOOKSTRUCT) -> bool {
     }
     // Windows translates HID consumer volume reports into injected extended keys
     // with no scan code. Leave other injected keys and our own playback alone.
-    event.dwExtraInfo != OKOM_KEY_MARK
-        && event.scanCode == 0
+    if event.dwExtraInfo == OKOM_KEY_MARK || event.dwExtraInfo == START_REPLAY_MARK {
+        return false;
+    }
+    if matches!(event.vkCode as u16, VK_LWIN | VK_RWIN) {
+        return event.flags & LLKHF_LOWER_IL_INJECTED == 0;
+    }
+    event.scanCode == 0
         && event.flags & (LLKHF_EXTENDED | LLKHF_LOWER_IL_INJECTED) == LLKHF_EXTENDED
         && volume_usage(event.vkCode as u16).is_some()
+}
+
+fn switch_id() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |elapsed| elapsed.as_micros() as u64)
+}
+
+fn windows_is_projected(injected_from_peer: bool) -> bool {
+    CONTROL.with_borrow(|controller| {
+        controller
+            .as_ref()
+            .is_some_and(|controller| controller.quiet_window_switching(injected_from_peer))
+    })
+}
+
+fn projected_start(event: &KBDLLHOOKSTRUCT, down: bool, injected_from_peer: bool) -> bool {
+    if event.dwExtraInfo == START_REPLAY_MARK || event.flags & LLKHF_LOWER_IL_INJECTED != 0 {
+        return false;
+    }
+    let pending = START_KEY.get();
+    let key = event.vkCode as u16;
+    if matches!(key, VK_LWIN | VK_RWIN) {
+        if !down && pending == key {
+            START_KEY.set(0);
+            publish_switch(
+                SwitchChord {
+                    id: switch_id(),
+                    steps: 0,
+                    tab: false,
+                    cancel: false,
+                },
+                "apps",
+            );
+            return true;
+        }
+        if down && (pending == key || (pending == 0 && windows_is_projected(injected_from_peer))) {
+            START_KEY.set(key);
+            return true;
+        }
+    }
+    if pending == 0 || !down {
+        return false;
+    }
+    START_KEY.set(0);
+    // Replay the saved modifier and this key together to preserve ordinary Win shortcuts.
+    let key_input = |vk, scan, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: START_REPLAY_MARK,
+            },
+        },
+    };
+    let mut flags = if event.flags & LLKHF_EXTENDED != 0 {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        0
+    };
+    let (vk, scan) = if event.scanCode == 0 {
+        (key, 0)
+    } else {
+        flags |= KEYEVENTF_SCANCODE;
+        (0, event.scanCode as u16)
+    };
+    let inputs = [key_input(pending, 0, 0), key_input(vk, scan, flags)];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        ) == inputs.len() as u32
+    }
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 {
         let event = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let injected = event.flags & LLKHF_INJECTED != 0;
+        let ours = !injected || event.dwExtraInfo == OKOM_KEY_MARK;
+        let mut chord = SWITCH_CHORD.get();
+        if ours && event.vkCode == u32::from(VK_ESCAPE) && (chord.id != 0 || chord.cancel) {
+            if down && chord.id != 0 {
+                publish_switch(chord, "cancel");
+            }
+            chord.id = 0;
+            chord.cancel = down;
+            SWITCH_CHORD.set(chord);
+            return 1;
+        }
         if is_capturable_key(event) {
-            let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let scan = event.scanCode as u16
                 | if event.flags & LLKHF_EXTENDED != 0 {
                     0x100
@@ -173,6 +325,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
             let key = match event.vkCode as u16 {
                 VK_PAUSE => Some(72),
                 VK_NUMLOCK => Some(83),
+                VK_LWIN => Some(227),
+                VK_RWIN => Some(231),
                 virtual_key => volume_usage(virtual_key).or_else(|| {
                     KEYS.iter()
                         .find(|(_, win, _)| *win == scan)
@@ -183,7 +337,50 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
                 Some(code) => Physical::Key { code, down },
                 None => Physical::UnmappedKey { down },
             };
-            if route(physical) {
+            if route(physical) && !(chord.tab && !down && event.vkCode == u32::from(VK_TAB)) {
+                if !down && START_KEY.get() == event.vkCode as u16 {
+                    START_KEY.set(0);
+                }
+                return 1;
+            }
+        }
+        if projected_start(event, down, injected && event.dwExtraInfo == OKOM_KEY_MARK) {
+            return 1;
+        }
+        if ours
+            && !down
+            && matches!(event.vkCode as u16, VK_MENU | VK_LMENU | VK_RMENU)
+            && chord.id != 0
+        {
+            publish_switch(chord, "select");
+            chord.id = 0;
+            SWITCH_CHORD.set(chord);
+        }
+        if ours && event.vkCode == u32::from(VK_TAB) {
+            if !down && chord.tab {
+                chord.tab = false;
+                SWITCH_CHORD.set(chord);
+                return 1;
+            }
+            if down
+                && (chord.id != 0
+                    || (event.flags & LLKHF_ALTDOWN != 0
+                        && unsafe { GetAsyncKeyState(VK_CONTROL.into()) } >= 0
+                        && windows_is_projected(injected)))
+            {
+                if chord.id == 0 {
+                    chord.id = switch_id();
+                    chord.steps = 0;
+                }
+                let step = if unsafe { GetAsyncKeyState(VK_SHIFT.into()) } < 0 {
+                    -1
+                } else {
+                    1
+                };
+                chord.steps = chord.steps.saturating_add(step);
+                chord.tab = true;
+                publish_switch(chord, "show");
+                SWITCH_CHORD.set(chord);
                 return 1;
             }
         }
