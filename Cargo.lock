@@ -2074,6 +2074,7 @@ name = "one-keyboard-one-mouse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "iroh",
  "serde",
  "serde_json",

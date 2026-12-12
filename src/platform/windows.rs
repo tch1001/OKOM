@@ -1,7 +1,7 @@
 use super::KEYS;
 use crate::{
     controller::Controller,
-    input::{Button, Event, Physical, Rect},
+    input::{Button, Event, Physical, Rect, VOLUME_DOWN, VOLUME_MUTE, VOLUME_UP},
 };
 use anyhow::{Result, bail};
 use std::{
@@ -18,6 +18,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+const OKOM_KEY_MARK: usize = 0x4f4b4f4d;
 
 thread_local! {
     static CONTROL: RefCell<Option<Controller>> = const { RefCell::new(None) };
@@ -94,10 +96,31 @@ fn route(event: Physical) -> bool {
     })
 }
 
+fn volume_usage(virtual_key: u16) -> Option<u16> {
+    match virtual_key {
+        VK_VOLUME_MUTE => Some(VOLUME_MUTE),
+        VK_VOLUME_UP => Some(VOLUME_UP),
+        VK_VOLUME_DOWN => Some(VOLUME_DOWN),
+        _ => None,
+    }
+}
+
+fn is_capturable_key(event: &KBDLLHOOKSTRUCT) -> bool {
+    if event.flags & LLKHF_INJECTED == 0 {
+        return true;
+    }
+    // Windows translates HID consumer volume reports into injected extended keys
+    // with no scan code. Leave other injected keys and our own playback alone.
+    event.dwExtraInfo != OKOM_KEY_MARK
+        && event.scanCode == 0
+        && event.flags & (LLKHF_EXTENDED | LLKHF_LOWER_IL_INJECTED) == LLKHF_EXTENDED
+        && volume_usage(event.vkCode as u16).is_some()
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 {
         let event = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
-        if event.flags & LLKHF_INJECTED == 0 {
+        if is_capturable_key(event) {
             let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let scan = event.scanCode as u16
                 | if event.flags & LLKHF_EXTENDED != 0 {
@@ -108,10 +131,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
             let key = match event.vkCode as u16 {
                 VK_PAUSE => Some(72),
                 VK_NUMLOCK => Some(83),
-                _ => KEYS
-                    .iter()
-                    .find(|(_, win, _)| *win == scan)
-                    .map(|&(id, _, _)| id),
+                virtual_key => volume_usage(virtual_key).or_else(|| {
+                    KEYS.iter()
+                        .find(|(_, win, _)| *win == scan)
+                        .map(|&(id, _, _)| id)
+                }),
             };
             let physical = match key {
                 Some(code) => Physical::Key { code, down },
@@ -242,22 +266,29 @@ pub fn inject(event: Event) {
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         ),
         Event::Key { code, down } => {
-            if let Some(&(_, scan, _)) = KEYS.iter().find(|(id, _, _)| *id == code) {
-                if code == 72 {
-                    submit(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_PAUSE,
-                                wScan: 0,
-                                dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
+            let virtual_key = match code {
+                72 => Some(VK_PAUSE),
+                VOLUME_MUTE => Some(VK_VOLUME_MUTE),
+                VOLUME_UP => Some(VK_VOLUME_UP),
+                VOLUME_DOWN => Some(VK_VOLUME_DOWN),
+                _ => None,
+            };
+            if let Some(w_vk) = virtual_key {
+                submit(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: w_vk,
+                            wScan: 0,
+                            dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                            time: 0,
+                            dwExtraInfo: OKOM_KEY_MARK,
                         },
-                    });
-                    return;
-                }
+                    },
+                });
+                return;
+            }
+            if let Some(&(_, scan, _)) = KEYS.iter().find(|(id, _, _)| *id == code) {
                 let mut flags = KEYEVENTF_SCANCODE;
                 if !down {
                     flags |= KEYEVENTF_KEYUP;
@@ -298,6 +329,35 @@ pub fn inject(event: Event) {
             }
         }
         Event::Leave | Event::Wake | Event::Heartbeat => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_windows_consumer_volume_keys_without_recapturing_playback() {
+        let mut event = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(VK_VOLUME_DOWN),
+            scanCode: 0,
+            flags: LLKHF_INJECTED | LLKHF_EXTENDED,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        assert!(is_capturable_key(&event));
+        event.flags |= LLKHF_UP;
+        assert!(is_capturable_key(&event));
+        event.dwExtraInfo = OKOM_KEY_MARK;
+        assert!(!is_capturable_key(&event));
+        event.dwExtraInfo = 0;
+        event.flags |= LLKHF_LOWER_IL_INJECTED;
+        assert!(!is_capturable_key(&event));
+        event.flags &= !LLKHF_LOWER_IL_INJECTED;
+        event.vkCode = u32::from(VK_RETURN);
+        assert!(!is_capturable_key(&event));
+        event.flags = 0;
+        assert!(is_capturable_key(&event));
     }
 }
 

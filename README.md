@@ -63,4 +63,4 @@ The repository can be shared without credentials. Each device stores its identit
 
 ## Current limits
 
-This version has a command-line interface and uses one logical desktop rectangle per device. Multiple displays attached to the same computer share that rectangle. Use one physical controller at a time. The controller role is selected on startup, and media keys and some platform-specific keys are outside the shared keyboard table. Windows secure desktops and elevated applications can reject synthetic input from a normal app. System login screens are outside the supported desktop session.
+The layout uses one logical desktop rectangle per device. Multiple displays attached to the same computer share that rectangle. Use one physical controller at a time. The controller role is selected on startup. Volume up, volume down, and mute are shared; other media keys and some platform-specific keys are outside the shared keyboard table. Windows secure desktops and elevated applications can reject synthetic input from a normal app. System login screens are outside the supported desktop session.

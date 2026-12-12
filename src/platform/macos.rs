@@ -1,7 +1,7 @@
 use super::KEYS;
 use crate::{
     controller::Controller,
-    input::{Button, Event, Physical, Rect},
+    input::{Button, Event, Physical, Rect, VOLUME_DOWN, VOLUME_MUTE, VOLUME_UP},
 };
 use anyhow::{Result, bail};
 use std::{ffi::c_void, ptr::null_mut, sync::Mutex};
@@ -111,6 +111,26 @@ const DELTA_X: u32 = 4;
 const DELTA_Y: u32 = 5;
 const WHEEL_Y: u32 = 11;
 const WHEEL_X: u32 = 12;
+const SYSTEM_DEFINED: u32 = 14;
+
+// (USB HID Keyboard/Keypad usage, macOS NX_KEYTYPE_* value).
+const VOLUME_KEYS: &[(u16, u16)] = &[(VOLUME_MUTE, 7), (VOLUME_UP, 0), (VOLUME_DOWN, 1)];
+
+unsafe extern "C" {
+    fn okom_read_aux_button(event: Object, key: *mut u16, down: *mut bool) -> bool;
+    fn okom_create_aux_button(key: u16, down: bool) -> Object;
+}
+
+fn volume_button(event: Object) -> Option<(u16, bool)> {
+    let mut native = 0;
+    let mut down = false;
+    if !unsafe { okom_read_aux_button(event, &mut native, &mut down) } {
+        return None;
+    }
+    VOLUME_KEYS
+        .iter()
+        .find_map(|&(usage, key)| (key == native).then_some((usage, down)))
+}
 
 // (USB HID, device-specific flag, generic flag) for left/right modifiers.
 const MODIFIERS: &[(u16, u64, u64)] = &[
@@ -182,9 +202,25 @@ pub fn run_capture(controller: Controller) -> Result<()> {
         modifier_keys: 0,
         caps_lock: false,
     };
-    let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
-        .into_iter()
-        .fold(0, |mask, kind| mask | (1 << kind));
+    let mask = [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        10,
+        11,
+        12,
+        SYSTEM_DEFINED,
+        22,
+        25,
+        26,
+        27,
+    ]
+    .into_iter()
+    .fold(0, |mask, kind| mask | (1 << kind));
     unsafe {
         state.tap = CGEventTapCreate(1, 0, 0, mask, capture, (&mut state as *mut Capture).cast());
         if state.tap.is_null() {
@@ -279,6 +315,12 @@ unsafe extern "C" fn capture(_proxy: Object, kind: u32, event: Object, state: Ob
                 }
             }
         }
+        SYSTEM_DEFINED => {
+            let Some((code, down)) = volume_button(event) else {
+                return event;
+            };
+            Physical::Key { code, down }
+        }
         22 => {
             let wheel = |delta: i64| {
                 delta
@@ -359,6 +401,19 @@ pub fn warp((x, y): (i32, i32)) {
 }
 
 pub fn inject(event: Event) {
+    if let Event::Key { code, down } = event
+        && let Some(&(_, native)) = VOLUME_KEYS.iter().find(|&&(usage, _)| usage == code)
+    {
+        unsafe {
+            let event = okom_create_aux_button(native, down);
+            if !event.is_null() {
+                CGEventSetIntegerValueField(event, SOURCE_USER_DATA, SOURCE_MARK);
+                CGEventPost(0, event);
+                CFRelease(event);
+            }
+        }
+        return;
+    }
     let mut output = OUTPUT.lock().unwrap();
     unsafe {
         let source = null_mut();
@@ -441,6 +496,24 @@ pub fn inject(event: Event) {
             CGEventSetIntegerValueField(event, SOURCE_USER_DATA, SOURCE_MARK);
             CGEventPost(0, event);
             CFRelease(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_events_preserve_native_key_and_press_state() {
+        for &(usage, native) in VOLUME_KEYS {
+            for down in [true, false] {
+                let event = unsafe { okom_create_aux_button(native, down) };
+                assert!(!event.is_null());
+                let button = volume_button(event);
+                unsafe { CFRelease(event) };
+                assert_eq!(button, Some((usage, down)));
+            }
         }
     }
 }

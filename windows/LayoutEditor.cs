@@ -339,6 +339,7 @@ namespace OneKeyboardOneMouse
                 "Right Arrow", "Left Arrow", "Down Arrow", "Up Arrow", "Num Lock", "Keypad /", "Keypad *", "Keypad -", "Keypad +", "Keypad Enter");
             AddOptions(89, Enumerable.Range(1, 9).Concat(new[] { 0 }).Select(n => "Keypad " + n).Concat(new[] { "Keypad .", "ISO backslash" }).ToArray());
             AddOptions(104, Enumerable.Range(13, 8).Select(n => "F" + n).ToArray());
+            AddOptions(127, "Volume Mute", "Volume Up", "Volume Down");
             AddOptions(4, "ABCDEFGHIJKLMNOPQRSTUVWXYZ".Select(ch => ch.ToString()).ToArray());
             AddOptions(30, "1234567890".Select(ch => ch.ToString()).ToArray());
             foreach (var key in document.Mappings.Values.SelectMany(map => map).SelectMany(pair => new[] { pair.Key, pair.Value }))

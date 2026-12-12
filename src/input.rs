@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 pub const F12: u16 = 69;
+pub const VOLUME_MUTE: u16 = 127;
+pub const VOLUME_UP: u16 = 128;
+pub const VOLUME_DOWN: u16 = 129;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Position {
