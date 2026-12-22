@@ -9,7 +9,10 @@ staging=$(mktemp -d "$applications/.okom-swap.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 contents="$staging/OKOM Display Swap.app/Contents"
 mkdir -p "$contents/MacOS"
-swiftc -swift-version 5 -parse-as-library -O "$project/macos/ScreenSwap.swift" -o "$contents/MacOS/OKOMDisplaySwap"
+clang -fobjc-arc -O2 -c "$project/macos/VirtualDesktop.m" -o "$staging/VirtualDesktop.o"
+swiftc -swift-version 5 -parse-as-library -O -import-objc-header "$project/macos/VirtualDesktop.h" \
+    "$project/macos/ScreenSwap.swift" "$project/macos/VideoCodec.swift" \
+    "$staging/VirtualDesktop.o" -o "$contents/MacOS/OKOMDisplaySwap"
 cat > "$contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -22,7 +25,7 @@ cat > "$contents/Info.plist" <<'EOF'
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 EOF
-/usr/bin/codesign --force --sign - "$staging/OKOM Display Swap.app"
+/usr/bin/codesign --force --sign "${OKOM_SIGN_IDENTITY:--}" "$staging/OKOM Display Swap.app"
 /usr/bin/codesign --verify --strict "$staging/OKOM Display Swap.app"
 
 if [ -e "$app" ]; then

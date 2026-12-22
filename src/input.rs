@@ -22,14 +22,53 @@ pub enum Button {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Event {
-    Enter(Position),
+    Enter {
+        #[serde(flatten)]
+        position: Position,
+        // The choice is latched for subsequent motion datagrams. Standalone
+        // swaps and older senders use coordinates relative to the captured panel.
+        #[serde(default)]
+        desktop: bool,
+    },
     Leave,
     Move(Position),
-    Key { code: u16, down: bool },
-    Button { button: Button, down: bool },
-    Scroll { x: i16, y: i16 },
+    Key {
+        code: u16,
+        down: bool,
+    },
+    Button {
+        button: Button,
+        down: bool,
+    },
+    Scroll {
+        x: i16,
+        y: i16,
+    },
     Wake,
     Heartbeat,
+    // Both corners are normalized to the outgoing picture, without its
+    // letterbox. Only send this to peers advertising region_capture.
+    Capture {
+        start: Position,
+        end: Position,
+        clipboard: bool,
+    },
+}
+
+impl Event {
+    pub fn enter(position: Position) -> Self {
+        Self::Enter {
+            position,
+            desktop: false,
+        }
+    }
+
+    pub fn enter_desktop(position: Position) -> Self {
+        Self::Enter {
+            position,
+            desktop: true,
+        }
+    }
 }
 
 pub enum Physical {
@@ -50,6 +89,13 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn intersects(self, other: Self) -> bool {
+        self.x < other.x.saturating_add(other.width)
+            && other.x < self.x.saturating_add(self.width)
+            && self.y < other.y.saturating_add(other.height)
+            && other.y < self.y.saturating_add(self.height)
+    }
+
     pub fn contains(self, x: i32, y: i32) -> bool {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }

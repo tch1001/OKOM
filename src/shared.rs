@@ -23,19 +23,35 @@ pub struct Profile {
     pub layout: Arc<Layout>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Device {
+    #[serde(default)]
+    pub region_capture: bool,
+    #[serde(default)]
+    pub codec_v1: bool,
+    #[serde(default)]
+    pub windows_virtual_available: bool,
     pub platform: String,
     pub can_control: bool,
+    #[serde(default)]
+    pub local_swap_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_answer: Option<(String, u8)>,
     pub displays: Vec<Display>,
     #[serde(default)]
     pub bounds: Option<crate::input::Rect>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Display {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub bounds: Option<crate::input::Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -45,10 +61,13 @@ struct State {
     path: PathBuf,
     home: String,
     id: EndpointId,
-    device: Device,
+    device: watch::Sender<Device>,
     commit: Mutex<()>,
+    pending_preset: Mutex<Option<String>>,
     profiles: watch::Sender<Arc<Profile>>,
     layouts: watch::Sender<Arc<Layout>>,
+    #[cfg(target_os = "macos")]
+    peer_cursor: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -84,23 +103,142 @@ impl Shared {
         profile.layout.validate("")?;
         let (layouts, _) = watch::channel(profile.layout.clone());
         let (profiles, _) = watch::channel(Arc::new(profile));
+        let (device, _) = watch::channel(device);
         Ok(Self(Arc::new(State {
             path: path_to_profile,
             home,
             id,
             device,
             commit: Mutex::new(()),
+            pending_preset: Mutex::new(None),
             profiles,
             layouts,
+            #[cfg(target_os = "macos")]
+            peer_cursor: watch::channel(false).0,
         })))
     }
 
     pub fn home(&self) -> &str {
         &self.0.home
     }
-    pub fn device(&self) -> &Device {
-        &self.0.device
+    pub fn device(&self) -> Device {
+        self.0.device.borrow().clone()
     }
+    pub fn device_changes(&self) -> watch::Receiver<Device> {
+        self.0.device.subscribe()
+    }
+
+    // Only queue the latest selection. Keep validation, file writes and
+    // peer synchronization off the low-level input callback.
+    pub fn request_preset(&self, id: &str) {
+        *self.0.pending_preset.lock().unwrap() = Some(id.to_owned());
+    }
+
+    pub fn take_preset(&self) -> Option<String> {
+        self.0.pending_preset.lock().unwrap().take()
+    }
+
+    // One temporary request/reply travels with device status, never in
+    // the saved profile. Only a function number is returned, no text.
+    pub fn refresh_shortcut_request(
+        &self,
+        token: Option<String>,
+        peers: &std::collections::BTreeMap<String, Device>,
+    ) {
+        self.0.device.send_if_modified(|device| {
+            let expired = device.shortcut_answer.as_ref().is_some_and(|(t, _)| {
+                Some(t) != token.as_ref()
+                    && !peers
+                        .values()
+                        .any(|p| p.shortcut_request.as_ref() == Some(t))
+            });
+            let changed = device.shortcut_request != token;
+            device.shortcut_request = token;
+            if expired {
+                device.shortcut_answer = None;
+            }
+            expired || changed
+        });
+    }
+
+    pub fn record_shortcut(&self, token: String, number: u8) {
+        self.0.device.send_if_modified(|device| {
+            if device
+                .shortcut_answer
+                .as_ref()
+                .is_some_and(|(t, _)| *t == token)
+            {
+                return false;
+            }
+            device.shortcut_answer = Some((token, number));
+            true
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_peer_cursor(&self, active: bool) {
+        self.0.peer_cursor.send_replace(active);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn monitor_displays(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let mut cursor = self.0.peer_cursor.subscribe();
+            let file = self.0.path.with_file_name("screen-swap-peer-active");
+            tokio::spawn(async move {
+                loop {
+                    if *cursor.borrow_and_update() {
+                        let _ = fs::write(&file, []);
+                    } else {
+                        let _ = fs::remove_file(&file);
+                    }
+                    if cursor.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let shared = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                tick.tick().await;
+                let profile = shared.profile();
+                let monitors = profile.layout.monitors.get(shared.home());
+                shared.update_monitors(crate::platform::displays_for_layout(monitors), false);
+            }
+        });
+    }
+
+    pub fn update_monitors(&self, mut displays: Vec<Display>, windows_virtual_available: bool) {
+        let bounds = crate::platform::bounds()
+            .ok()
+            .filter(|b| !displays.is_empty() && crate::topology::valid(*b));
+        // An empty inventory invalidates the last routes just like a partial
+        // unplug. A connected peer is not proof that it has a usable display.
+        if bounds.is_none() {
+            displays.clear();
+        }
+        let active = bounds.is_some()
+            && cfg!(target_os = "macos")
+            && crate::swap::local_view_active(self.0.path.parent().unwrap());
+        self.0.device.send_if_modified(|device| {
+            if device.displays == displays
+                && device.bounds == bounds
+                && device.local_swap_active == active
+                && device.windows_virtual_available == windows_virtual_available
+            {
+                return false;
+            }
+            device.displays = displays;
+            device.bounds = bounds;
+            device.local_swap_active = active;
+            device.windows_virtual_available = windows_virtual_available;
+            true
+        });
+    }
+
     pub fn profiles(&self) -> watch::Receiver<Arc<Profile>> {
         self.0.profiles.subscribe()
     }
@@ -119,7 +257,7 @@ impl Shared {
             .chain(layout.displays.keys())
             .find(|name| {
                 if name.as_str() == self.home() {
-                    self.device().can_control
+                    self.0.device.borrow().can_control
                 } else {
                     links.can_control(name)
                 }
@@ -153,6 +291,21 @@ impl Shared {
         let _guard = self.0.commit.lock().unwrap();
         if profile.version > self.profile().version {
             self.persist(Arc::new(profile))?;
+        }
+        Ok(())
+    }
+
+    pub fn local_swap_enabled(&self) -> bool {
+        self.profile()
+            .layout
+            .swap
+            .as_ref()
+            .is_some_and(|s| s.enabled && (self.home() == s.windows || self.home() == s.mac))
+    }
+
+    pub fn stop_local_swap(&self) -> Result<()> {
+        if self.local_swap_enabled() {
+            self.set_swap(Some(false))?;
         }
         Ok(())
     }
@@ -207,8 +360,14 @@ mod tests {
         let seed = directory.join("layout.json");
         fs::write(&seed, br#"{"displays":{"brick":{"x":0,"y":0,"width":100,"height":100},"mac":{"x":0,"y":-100,"width":100,"height":100}}}"#).unwrap();
         let device = Device {
+            region_capture: false,
             platform: "test".into(),
             can_control: true,
+            codec_v1: true,
+            windows_virtual_available: false,
+            local_swap_active: false,
+            shortcut_request: None,
+            shortcut_answer: None,
             displays: vec![],
             bounds: None,
         };

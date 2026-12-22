@@ -1,4 +1,5 @@
 mod config;
+mod configurations;
 mod controller;
 mod editor;
 mod input;
@@ -6,7 +7,10 @@ mod network;
 mod platform;
 mod shared;
 mod swap;
+mod topology;
 mod wake;
+#[cfg(windows)]
+mod windows_virtual;
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -124,8 +128,14 @@ async fn main() -> Result<()> {
                     label.clone(),
                     secret.public(),
                     shared::Device {
+                        region_capture: cfg!(target_os = "macos"),
+                        codec_v1: true,
+                        windows_virtual_available: false,
                         platform: if cfg!(windows) { "windows" } else { "mac" }.into(),
                         can_control,
+                        local_swap_active: false,
+                        shortcut_request: None,
+                        shortcut_answer: None,
                         displays: platform::displays(),
                         bounds: platform::bounds().ok(),
                     },
@@ -134,7 +144,14 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            let swap_view = swap::watch_view(&state);
+            #[cfg(windows)]
+            let _monitor = shared
+                .as_ref()
+                .map(|s| windows_virtual::start(s.clone(), links.clone()));
             if let Some(shared) = &shared {
+                #[cfg(target_os = "macos")]
+                shared.monitor_displays();
                 editor::start(&state, shared.clone(), links.clone());
                 swap::manage(
                     &state,
@@ -157,7 +174,7 @@ async fn main() -> Result<()> {
                         bounds,
                         links.clone(),
                         wake::Packets::load(&state)?,
-                        swap::watch_view(&state),
+                        swap_view,
                         shared.clone(),
                         swap::publish_cursor(&state),
                     ))

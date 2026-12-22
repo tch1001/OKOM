@@ -146,9 +146,20 @@ struct Link {
 }
 
 #[derive(Clone, Default)]
-pub struct Links(Arc<Mutex<BTreeMap<String, Link>>>);
+pub struct Links(
+    Arc<Mutex<BTreeMap<String, Link>>>,
+    #[cfg(test)] Option<(String, std::sync::mpsc::Sender<Event>)>,
+);
 
 impl Links {
+    #[cfg(test)]
+    pub fn test_peer(name: &str) -> (Self, std::sync::mpsc::Receiver<Event>) {
+        let (send, recv) = std::sync::mpsc::channel();
+        (
+            Self(Default::default(), Some((name.to_owned(), send))),
+            recv,
+        )
+    }
     pub fn wake_all(&self) {
         for link in self.0.lock().unwrap().values() {
             if supports_wake(&link.connection) && link.connection.close_reason().is_none() {
@@ -158,6 +169,10 @@ impl Links {
     }
 
     pub fn online(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if let Some((peer, _)) = &self.1 {
+            return name == peer;
+        }
         self.0
             .lock()
             .unwrap()
@@ -166,6 +181,10 @@ impl Links {
     }
 
     pub fn send(&self, name: &str, event: Event) -> bool {
+        #[cfg(test)]
+        if let Some((peer, tx)) = &self.1 {
+            return name == peer && tx.send(event).is_ok();
+        }
         let links = self.0.lock().unwrap();
         let Some(link) = links.get(name) else {
             return false;
@@ -195,6 +214,21 @@ impl Links {
                     .map(|device| (name.clone(), device.clone()))
             })
             .collect()
+    }
+
+    #[cfg(windows)]
+    pub fn region_capture(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if let Some((peer, _)) = &self.1 {
+            return name == peer;
+        }
+        self.0.lock().unwrap().get(name).is_some_and(|link| {
+            link.connection.close_reason().is_none()
+                && link
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.region_capture)
+        })
     }
 
     pub fn can_control(&self, name: &str) -> bool {
@@ -246,12 +280,18 @@ impl Sink {
             self.release(peer);
             return;
         }
-        if let Event::Enter(_) = event {
+        if let Event::Enter { .. } = event {
             if let Some(previous) = self.owner.filter(|owner| *owner != peer) {
                 if self.shared.is_none() {
                     return;
                 }
                 self.release(previous);
+            }
+            #[cfg(target_os = "macos")]
+            if self.owner.is_none()
+                && let Some(shared) = &self.shared
+            {
+                shared.set_peer_cursor(true);
             }
             self.owner = Some(peer);
         }
@@ -297,6 +337,10 @@ impl Sink {
             });
         }
         self.owner = None;
+        #[cfg(target_os = "macos")]
+        if let Some(shared) = &self.shared {
+            shared.set_peer_cursor(false);
+        }
     }
 }
 
@@ -551,6 +595,33 @@ struct Hello {
     device: Device,
 }
 
+// Older peers read the same top-level profile and ignore the optional geometry.
+#[derive(Serialize)]
+struct SettingsUpdate {
+    #[serde(flatten)]
+    profile: Arc<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<Device>,
+}
+
+#[derive(Deserialize)]
+struct SettingsGeometry {
+    device: Option<Device>,
+}
+
+impl SettingsUpdate {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        // Deserialize the original profile directly so JSON's numeric key-map
+        // keys keep their normal map-key coercion through the wire extension.
+        Ok(Self {
+            profile: Arc::new(serde_json::from_slice(bytes)?),
+            device: serde_json::from_slice::<SettingsGeometry>(bytes)
+                .ok()
+                .and_then(|frame| frame.device),
+        })
+    }
+}
+
 async fn exchange_settings(
     connection: &Connection,
     dialed: bool,
@@ -569,7 +640,7 @@ async fn exchange_settings(
     .map_err(|error| anyhow::anyhow!(error))?;
     let hello = shared.map(|shared| Hello {
         label: shared.home().to_owned(),
-        device: shared.device().clone(),
+        device: shared.device(),
     });
     let remote: Option<Hello> = time::timeout(CONNECT_TIMEOUT, async {
         write_settings(&mut send, &hello).await?;
@@ -582,18 +653,29 @@ async fn exchange_settings(
                 link.device = Some(remote.device);
             }
             let mut profiles = shared.profiles();
+            let mut devices = shared.device_changes();
             let transmit = async {
                 loop {
-                    let profile = profiles.borrow_and_update().clone();
-                    time::timeout(CONNECT_TIMEOUT, write_settings(&mut send, profile.as_ref()))
-                        .await??;
-                    profiles.changed().await?;
+                    let frame = SettingsUpdate {
+                        profile: profiles.borrow_and_update().clone(),
+                        device: Some(devices.borrow_and_update().clone()),
+                    };
+                    time::timeout(CONNECT_TIMEOUT, write_settings(&mut send, &frame)).await??;
+                    tokio::select! {
+                        changed = profiles.changed() => changed?,
+                        changed = devices.changed() => changed?,
+                    }
                 }
             };
             let receive_profiles = async {
                 loop {
-                    let profile = read_settings::<Profile>(&mut receive).await?;
-                    if let Err(error) = shared.receive(profile) {
+                    let update = SettingsUpdate::decode(&read_settings_bytes(&mut receive).await?)?;
+                    if let Some(device) = update.device.filter(|device| device.displays.len() <= 32)
+                        && let Some(link) = links.0.lock().unwrap().get_mut(name)
+                    {
+                        link.device = Some(device);
+                    }
+                    if let Err(error) = shared.receive((*update.profile).clone()) {
                         eprintln!("shared layout from {name}: {error:#}");
                     }
                 }
@@ -620,13 +702,17 @@ async fn write_settings<T: Serialize>(stream: &mut SendStream, value: &T) -> Res
 }
 
 async fn read_settings<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<T> {
+    Ok(serde_json::from_slice(&read_settings_bytes(stream).await?)?)
+}
+
+async fn read_settings_bytes(stream: &mut RecvStream) -> Result<Vec<u8>> {
     let length = AsyncReadExt::read_u32(stream).await? as usize;
     if length > MAX_PROFILE {
         bail!("oversized shared layout");
     }
     let mut contents = vec![0; length];
     AsyncReadExt::read_exact(stream, &mut contents).await?;
-    Ok(serde_json::from_slice(&contents)?)
+    Ok(contents)
 }
 
 async fn write_event(stream: &mut SendStream, event: Event) -> Result<()> {
@@ -652,6 +738,55 @@ async fn read_event(stream: &mut RecvStream) -> Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_carries_coordinate_space_without_changing_legacy_xy() {
+        let position = Position { x: 4321, y: 54321 };
+        let old: Event = serde_json::from_str(r#"{"Enter":{"x":4321,"y":54321}}"#).unwrap();
+        assert!(matches!(old, Event::Enter {position:p,desktop:false} if p==position));
+        let bytes = serde_json::to_vec(&Event::enter_desktop(position)).unwrap();
+        let roundtrip: Event = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(roundtrip, Event::Enter {position:p,desktop:true} if p==position));
+        #[derive(Deserialize)]
+        enum OldEvent {
+            Enter(Position),
+        }
+        let OldEvent::Enter(p) = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(p, position);
+    }
+
+    #[test]
+    fn live_geometry_updates_preserve_the_existing_profile_format() {
+        let author = iroh::SecretKey::generate().public();
+        let profile = serde_json::json!({
+            "version": {"sequence": 1, "author": author },
+            "layout": {"displays": {}, "keymap": {"brick": {"227": 224}}}
+        });
+        let legacy = SettingsUpdate::decode(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(legacy.device.is_none());
+        let update = SettingsUpdate {
+            profile: legacy.profile,
+            device: Some(Device {
+                region_capture: true,
+                platform: "mac".to_owned(),
+                can_control: true,
+                codec_v1: true,
+                windows_virtual_available: false,
+                local_swap_active: false,
+                shortcut_request: None,
+                shortcut_answer: None,
+                displays: vec![],
+                bounds: None,
+            }),
+        };
+        let bytes = serde_json::to_vec(&update).unwrap();
+        let old_peer: Profile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old_peer.layout.keymap["brick"][&227], 224);
+        assert_eq!(old_peer.version, update.profile.version);
+        let new_peer = SettingsUpdate::decode(&bytes).unwrap();
+        assert_eq!(new_peer.profile.layout.keymap["brick"][&227], 224);
+        assert_eq!(new_peer.device.unwrap().platform, "mac");
+    }
 
     #[test]
     fn newer_motion_wins_and_packets_cannot_cross_clicks() {

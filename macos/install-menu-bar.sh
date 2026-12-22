@@ -24,7 +24,7 @@ mkdir -p "$contents/MacOS"
 install -m 755 "$binary" "$contents/MacOS/one-keyboard-one-mouse"
 install -m 644 "$project/macos/Info.plist" "$contents/Info.plist"
 /usr/bin/plutil -insert OKOMProjectPath -string "$project" "$contents/Info.plist"
-/usr/bin/codesign --force --sign - "$staging/One Keyboard One Mouse.app"
+/usr/bin/codesign --force --sign "${OKOM_SIGN_IDENTITY:--}" "$staging/One Keyboard One Mouse.app"
 /usr/bin/codesign --verify --strict "$staging/One Keyboard One Mouse.app"
 
 if [ -e "$app" ]; then

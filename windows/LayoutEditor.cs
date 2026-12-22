@@ -35,9 +35,14 @@ namespace OneKeyboardOneMouse
         private readonly Button removeDisplay = ActionButton("Remove display");
         private readonly Button removeMapping = ActionButton("Remove");
         private readonly Button setMapping = ActionButton("Set mapping");
-        private readonly ComboBox windowsDisplay = Picker("Windows swap display");
-        private readonly ComboBox macDisplay = Picker("Mac swap display");
-        private readonly Button swap = ActionButton("Swap displays");
+        private readonly ComboBox desktopSource = Picker("Desktop shown on this monitor");
+        private readonly Label mirrorHint = Caption("", 9f);
+        private readonly Button swap = ActionButton("Restore original displays");
+        private readonly ComboBox physical = Picker("Physical configuration");
+        private readonly ComboBox virtuals = Picker("Virtual configuration");
+        private readonly Dictionary<string, string> lastVirtual = new Dictionary<string, string>();
+        private Control configurations;
+        private bool editingConfiguration;
         private readonly ListBox priority = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Controller priority" };
         private readonly Label swapStatus = Caption("", 9f);
         private readonly Dictionary<int, KeyOption> choices = new Dictionary<int, KeyOption>();
@@ -45,6 +50,7 @@ namespace OneKeyboardOneMouse
         private string selected;
         private bool updating;
         private bool dirty;
+        private Label monitorHeading;
 
         [STAThread]
         private static void Main(string[] args)
@@ -69,7 +75,7 @@ namespace OneKeyboardOneMouse
             Font = new Font("Segoe UI", 10f);
             BackColor = Background;
             ForeColor = Ink;
-            ClientSize = new Size(1120, 733);
+            ClientSize = new Size(1120, 775);
             MinimumSize = new Size(880, 690);
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -83,7 +89,7 @@ namespace OneKeyboardOneMouse
             if (document.Managed)
             {
                 RefreshManaged();
-                var refresh = new System.Windows.Forms.Timer { Interval = 1000 };
+                var refresh = new System.Windows.Forms.Timer { Interval = 350 };
                 refresh.Tick += delegate { RefreshManaged(); };
                 refresh.Start();
                 FormClosed += delegate { refresh.Dispose(); };
@@ -94,25 +100,42 @@ namespace OneKeyboardOneMouse
 
         private Control BuildWindow()
         {
-            var shell = Table(1, 3);
+            var shell = Table(1, 4);
             shell.Padding = new Padding(24, 14, 24, 14);
-            shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+            shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
+            shell.RowStyles.Add(new RowStyle(SizeType.Absolute, document.Managed ? 80 : 0));
             shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
 
             var header = Table(1, 2);
             header.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
             header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            header.Controls.Add(Heading("Layout and key mappings", 22f), 0, 0);
-            header.Controls.Add(Caption("Arrange your computers and choose how special keys behave on each one.", 10f), 0, 1);
+            var title = Table(2, 1);
+            title.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            title.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            title.Controls.Add(Heading("Layout and key mappings", 22f), 0, 0);
+            if (document.Managed) {
+                var shortcuts = ActionButton("Display shortcuts…");
+                shortcuts.Click += delegate { EditShortcuts(); };
+                title.Controls.Add(shortcuts, 1, 0);
+            }
+            header.Controls.Add(title, 0, 0);
+            header.Controls.Add(Caption(document.Managed
+                ? "Physical configurations set monitor positions. Virtual configurations choose the desktops shown on those monitors."
+                : "Drag the physical monitors into place.", 10f), 0, 1);
             shell.Controls.Add(header, 0, 0);
+            if (document.Managed)
+            {
+                configurations = BuildConfigurations();
+                shell.Controls.Add(configurations, 0, 1);
+            }
 
             var body = Table(2, 1);
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 346));
             body.Controls.Add(BuildDiagram(), 0, 0);
             body.Controls.Add(BuildSidebar(), 1, 0);
-            shell.Controls.Add(body, 0, 1);
+            shell.Controls.Add(body, 0, 2);
 
             var footer = Table(2, 1);
             footer.Margin = new Padding(0, 9, 0, 0);
@@ -128,8 +151,369 @@ namespace OneKeyboardOneMouse
             actions.Controls.Add(close);
             actions.Controls.Add(save);
             footer.Controls.Add(actions, 1, 0);
-            shell.Controls.Add(footer, 0, 2);
+            shell.Controls.Add(footer, 0, 3);
             return shell;
+        }
+
+        private Control BuildConfigurations()
+        {
+            var bar = Table(2, 1);
+            bar.BackColor = Surface;
+            bar.Margin = new Padding(0, 0, 0, 10);
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            bar.Controls.Add(ConfigurationField(true, physical), 0, 0);
+            bar.Controls.Add(ConfigurationField(false, virtuals), 1, 0);
+            physical.SelectionChangeCommitted += delegate {
+                var chosen = physical.SelectedItem as LayoutDocument.Configuration;
+                if (chosen == null || chosen == document.ActivePhysical) return;
+                string recent;
+                lastVirtual.TryGetValue(chosen.Id, out recent);
+                var child = document.Virtuals.Where(v => v.PhysicalId == chosen.Id)
+                    .OrderByDescending(v => v.Id == recent).FirstOrDefault();
+                if (child != null) SelectConfiguration(child);
+                else RefreshConfigurations();
+            };
+            virtuals.SelectionChangeCommitted += delegate {
+                var chosen = virtuals.SelectedItem as LayoutDocument.Configuration;
+                if (chosen != null && chosen != document.ActiveVirtual) SelectConfiguration(chosen);
+            };
+            return bar;
+        }
+
+        private Control ConfigurationField(bool isPhysical, ComboBox picker)
+        {
+            string label = isPhysical ? "Physical configuration" : "Virtual configuration";
+            var field = Table(3, 2);
+            field.Padding = new Padding(14, 5, 7, 3);
+            field.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            field.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            field.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            field.RowStyles.Add(new RowStyle(SizeType.Absolute, 23));
+            field.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var caption = Heading(label, 10f);
+            field.Controls.Add(caption, 0, 0);
+            field.SetColumnSpan(caption, 3);
+            picker.Margin = new Padding(0, 4, 9, 0);
+            picker.DropDownWidth = 320;
+            field.Controls.Add(picker, 0, 1);
+            var create = ActionButton("New…");
+            var edit = ActionButton("Edit…");
+            create.AccessibleName = "New " + label.ToLowerInvariant();
+            edit.AccessibleName = "Rename or delete " + label.ToLowerInvariant();
+            create.Click += delegate { EditConfiguration(isPhysical, true); };
+            edit.Click += delegate { EditConfiguration(isPhysical, false); };
+            field.Controls.Add(create, 1, 1);
+            field.Controls.Add(edit, 2, 1);
+            return field;
+        }
+
+        private void RefreshConfigurations()
+        {
+            if (!document.Managed) return;
+            configurations.Enabled = document.Configured;
+            physical.Items.Clear();
+            virtuals.Items.Clear();
+            if (!document.Configured) return;
+            string parent = document.ActivePhysical.Id;
+            lastVirtual[parent] = document.ActiveVirtual.Id;
+            physical.Items.AddRange(document.Physical.ToArray());
+            physical.SelectedItem = document.ActivePhysical;
+            virtuals.Items.AddRange(document.Virtuals.Where(v => v.PhysicalId == parent).ToArray());
+            virtuals.SelectedItem = document.ActiveVirtual;
+        }
+
+        private void SelectConfiguration(LayoutDocument.Configuration choice)
+        {
+            // Reset the pickers before prompting. The current draft still
+            // belongs to the old pair until the controller accepts the switch.
+            RefreshConfigurations();
+            RunConfiguration("select_virtual", choice.Id);
+        }
+
+        private void RunConfiguration(string kind, string id = null, string name = null, string parent = null)
+        {
+            editingConfiguration = true;
+            try
+            {
+                if (dirty)
+                {
+                    var decision = MessageBox.Show(this,
+                        "Save the current edits before continuing? Choose No to discard them.",
+                        "Unsaved changes", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                        MessageBoxDefaultButton.Button3);
+                    if (decision == DialogResult.Cancel || (decision == DialogResult.Yes && !SaveLayout())) return;
+                    if (decision == DialogResult.No)
+                    {
+                        bool changedElsewhere = document.DiscardChanges();
+                        dirty = false;
+                        RefreshDisplays(selected);
+                        RefreshStatus();
+                        // A stale confirmation cannot authorize deleting new
+                        // child configurations or changing a different parent.
+                        if (changedElsewhere)
+                        {
+                            status.Text = "The layout changed on another device. Review the updated settings and try again.";
+                            return;
+                        }
+                    }
+                }
+                document.ChangeConfiguration(kind, id, name, parent);
+                RefreshDisplays(selected);
+                RefreshStatus();
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, error.Message, "Could not update configurations", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { editingConfiguration = false; }
+        }
+
+        private void EditShortcuts()
+        {
+            if (!document.Configured || dirty) {
+                status.Text = dirty ? "Save or discard your layout edits before setting shortcuts." : "Waiting for the controller.";
+                return;
+            }
+            editingConfiguration = true;
+            try {
+                using (var dialog = new ShortcutDialog(document)) {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    document.SaveShortcuts(dialog.Bindings);
+                    RefreshDisplays(selected);
+                    RefreshStatus();
+                    status.Text = "Display shortcuts saved on all paired computers.";
+                }
+            } catch (Exception error) {
+                MessageBox.Show(this, error.Message, "Display shortcuts", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            } finally { editingConfiguration = false; }
+        }
+
+        private sealed class ShortcutDialog : Form
+        {
+            internal readonly Dictionary<string, int> Bindings = new Dictionary<string, int>();
+            private readonly LayoutDocument doc;
+            private readonly ListView list = new ListView { Dock = DockStyle.Fill, View = View.Details,
+                MultiSelect = false, FullRowSelect = true, HideSelection = false,
+                HeaderStyle = ColumnHeaderStyle.Nonclickable, AccessibleName = "Display shortcuts" };
+            private readonly Button press = ActionButton("Press key", true);
+            private readonly Button clear = ActionButton("Clear");
+            private readonly Button apply = ActionButton("Save shortcuts", true);
+            private readonly Label hint = Caption("", 10f);
+            private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer { Interval = 70 };
+            private string token;
+            private DateTime deadline;
+            private ListViewItem Selected { get { return list.SelectedItems.Count == 1 ? list.SelectedItems[0] : null; } }
+
+            internal ShortcutDialog(LayoutDocument document)
+            {
+                doc = document;
+                Text = "Display shortcuts";
+                Font = new Font("Segoe UI", 10f);
+                BackColor = Background;
+                ForeColor = Ink;
+                AutoScaleMode = AutoScaleMode.Dpi;
+                StartPosition = FormStartPosition.CenterParent;
+                ShowInTaskbar = false;
+                MaximizeBox = MinimizeBox = false;
+                ClientSize = new Size(644, 400);
+                MinimumSize = new Size(620, 370);
+                var shell = Table(1, 5);
+                shell.Padding = new Padding(20, 13, 20, 15);
+                foreach (int height in new[] { 36, 45, 0, 53, 42 })
+                    shell.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
+                shell.Controls.Add(Heading("Display shortcuts", 16f), 0, 0);
+                shell.Controls.Add(Caption("Select a preset, then choose Press key. Use F13–F20 for both computers.\nHold Esc to restore the original displays. F12 switches control.", 10f), 0, 1);
+                list.Columns.Add("Physical layout", 175);
+                list.Columns.Add("Virtual configuration", 290);
+                list.Columns.Add("Key", 90);
+                foreach (var v in doc.Virtuals) {
+                    var p = doc.Physical.First(x => x.Id == v.PhysicalId);
+                    if (v.Shortcut != 0) Bindings[v.Id] = v.Shortcut;
+                    var row = new ListViewItem(new[] { p.Name, v.Name, v.Shortcut == 0 ? "—" : "F" + v.Shortcut }) { Tag = v.Id };
+                    list.Items.Add(row);
+                    if (v.Id == doc.ActiveVirtual.Id) row.Selected = true;
+                }
+                shell.Controls.Add(list, 0, 2);
+                shell.Controls.Add(hint, 0, 3);
+                var footer = Table(3, 1);
+                footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                var left = Row(); left.Controls.AddRange(new Control[] { press, clear });
+                var cancel = ActionButton("Cancel");
+                cancel.DialogResult = DialogResult.Cancel;
+                CancelButton = cancel;
+                apply.DialogResult = DialogResult.OK;
+                var right = Row(); right.Controls.AddRange(new Control[] { cancel, apply });
+                footer.Controls.Add(left, 0, 0); footer.Controls.Add(right, 2, 0);
+                shell.Controls.Add(footer, 0, 4);
+                Controls.Add(shell);
+                list.SelectedIndexChanged += delegate { UpdateActions(); };
+                Shown += delegate { UpdateActions(); list.Focus(); };
+                press.Click += delegate { if (token == null) StartListening(); else StopListening("Recording cancelled."); };
+                clear.Click += delegate { Assign(0); };
+                poll.Tick += delegate { ReadKey(); };
+                Deactivate += delegate { if (token != null) StopListening("Recording cancelled."); };
+                FormClosed += delegate { StopListening(""); poll.Dispose(); };
+            }
+
+            private void UpdateActions()
+            {
+                press.Enabled = Selected != null;
+                press.Text = token == null ? "Press key" : "Stop listening";
+                apply.Enabled = list.Enabled = token == null;
+                clear.Enabled = token == null && Selected != null && Bindings.ContainsKey((string)Selected.Tag);
+            }
+
+            private void StartListening()
+            {
+                if (Selected == null) return;
+                try {
+                    token = Guid.NewGuid().ToString("N");
+                    File.WriteAllText(doc.ListenerPath, token, new System.Text.UTF8Encoding(false));
+                    deadline = DateTime.UtcNow.AddSeconds(12);
+                    hint.Text = "Preparing keyboard…";
+                    UpdateActions();
+                    poll.Start();
+                } catch (Exception ex) { StopListening(ex.Message); }
+            }
+
+            private void StopListening(string message)
+            {
+                poll.Stop();
+                if (token != null) {
+                    try { if (File.ReadAllText(doc.ListenerPath) == token) File.Delete(doc.ListenerPath); }
+                    catch (IOException) {} catch (UnauthorizedAccessException) {}
+                }
+                token = null;
+                hint.Text = message;
+                UpdateActions();
+            }
+
+            private void ReadKey()
+            {
+                if (token == null) return;
+                if (DateTime.UtcNow >= deadline) { StopListening("No key received. Check that OKOM is running and try again."); return; }
+                try {
+                    var number = doc.ReadShortcut(token);
+                    if (number == 0) hint.Text = "Press F1–F11 or F13–F24 without modifiers. F21–F24 require a Windows keyboard host.";
+                    else if (number.HasValue) {
+                        StopListening("");
+                        Assign(number.Value);
+                    }
+                } catch (IOException) {}
+                catch (Exception ex) { StopListening(ex.Message); }
+            }
+
+            private void Assign(int key)
+            {
+                var row = Selected;
+                if (row == null) return;
+                string id = (string)row.Tag;
+                foreach (ListViewItem other in list.Items) {
+                    int value;
+                    if (other != row && Bindings.TryGetValue((string)other.Tag, out value) && value == key) {
+                        hint.Text = "F" + key + " is assigned to " + other.Text + " / " + other.SubItems[1].Text + ". Clear it first.";
+                        return;
+                    }
+                }
+                if (key == 0) Bindings.Remove(id); else Bindings[id] = key;
+                row.SubItems[2].Text = key == 0 ? "—" : "F" + key;
+                hint.Text = "Choose Save shortcuts to sync your changes.";
+                UpdateActions();
+            }
+        }
+
+        private void EditConfiguration(bool isPhysical, bool create)
+        {
+            if (!document.Configured) return;
+            editingConfiguration = true;
+            try
+            {
+                var current = isPhysical ? document.ActivePhysical : document.ActiveVirtual;
+                var children = document.Virtuals.Where(v => v.PhysicalId == document.ActivePhysical.Id).ToList();
+                string type = isPhysical ? "physical" : "virtual";
+                string title = (create ? "New " : "Edit ") + type + " configuration";
+                bool showParent = create && !isPhysical;
+                using (var dialog = new Form { Text = title, StartPosition = FormStartPosition.CenterParent,
+                    FormBorderStyle = FormBorderStyle.FixedDialog, ShowInTaskbar = false, MaximizeBox = false,
+                    MinimizeBox = false, ClientSize = new Size(460, showParent ? 252 : 192), Font = Font, BackColor = Surface,
+                    AutoScaleMode = AutoScaleMode.Dpi })
+                {
+                    var stack = Table(1, 0);
+                    stack.Padding = new Padding(16, 10, 16, 10);
+                    dialog.Controls.Add(stack);
+                    var name = new TextBox { Text = create ? "" : current.Name, Dock = DockStyle.Fill, AccessibleName = title + " name" };
+                    AddRow(stack, Field("Name", name), 54);
+                    var parent = Picker("Inherit monitor positions from");
+                    if (showParent)
+                    {
+                        parent.Items.AddRange(document.Physical.ToArray());
+                        parent.SelectedItem = document.ActivePhysical;
+                        AddRow(stack, Field("Inherit monitor positions from", parent), 57);
+                    }
+                    var help = Caption("", 10f);
+                    help.UseMnemonic = false;
+                    if (isPhysical)
+                        help.Text = create
+                            ? "Copy the current monitor positions. The new configuration starts with each monitor showing its own desktop."
+                            : String.Format("This setup supplies monitor positions to {0} virtual configuration{1}.",
+                                children.Count, children.Count == 1 ? "" : "s");
+                    else if (!create)
+                        help.Text = "Uses the monitor positions from “" + document.ActivePhysical.Name + "”.";
+                    else
+                    {
+                        Action describe = delegate {
+                            help.Text = parent.SelectedItem == document.ActivePhysical
+                                ? "Copy the saved desktop assignments. Moving a monitor later updates all virtual configurations for this physical layout."
+                                : "Copy the first saved virtual configuration for the selected physical layout.";
+                        };
+                        parent.SelectedIndexChanged += delegate { describe(); };
+                        describe();
+                    }
+                    AddRow(stack, help, 61);
+                    var actions = Row();
+                    var apply = ActionButton(create ? "Create and use" : "Rename", true);
+                    apply.DialogResult = DialogResult.OK;
+                    Action validate = delegate {
+                        apply.Enabled = name.Text.Trim().Length > 0 && (create || name.Text.Trim() != current.Name);
+                    };
+                    name.TextChanged += delegate { validate(); };
+                    validate();
+                    var cancel = ActionButton("Cancel");
+                    cancel.DialogResult = DialogResult.Cancel;
+                    actions.Controls.Add(apply);
+                    actions.Controls.Add(cancel);
+                    if (!create)
+                    {
+                        var remove = ActionButton("Delete…");
+                        remove.Enabled = isPhysical ? document.Physical.Count > 1 : children.Count > 1;
+                        remove.ForeColor = Color.FromArgb(171, 36, 58);
+                        remove.DialogResult = DialogResult.Yes;
+                        actions.Controls.Add(remove);
+                    }
+                    AddRow(stack, actions, 43);
+                    dialog.AcceptButton = apply;
+                    dialog.CancelButton = cancel;
+                    var answer = dialog.ShowDialog(this);
+                    if (answer == DialogResult.Yes)
+                    {
+                        string message = "Delete “" + current.Name + "”";
+                        if (isPhysical) message += " and all of these virtual configurations?\n\n" +
+                            String.Join("\n", children.Select(v => "• " + v.Name));
+                        else message += "?";
+                        if (MessageBox.Show(this, message + "\n\nOKOM will switch to a remaining configuration.",
+                            "Delete " + type + " configuration", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                            MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                            RunConfiguration("delete_" + type, current.Id);
+                    }
+                    else if (answer == DialogResult.OK)
+                        RunConfiguration((create ? "create_" : "rename_") + type, create ? null : current.Id,
+                            name.Text.Trim(), showParent ? ((LayoutDocument.Configuration)parent.SelectedItem).Id : null);
+                }
+            }
+            finally { editingConfiguration = false; }
         }
 
         private Control BuildDiagram()
@@ -144,13 +528,14 @@ namespace OneKeyboardOneMouse
             var heading = Table(2, 1);
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            heading.Controls.Add(Heading("Display arrangement", 13f), 0, 0);
+            monitorHeading = Heading("Physical monitors", 13f);
+            heading.Controls.Add(monitorHeading, 0, 0);
             var fit = ActionButton("Fit view");
             fit.Click += delegate { canvas.Fit(); };
             heading.Controls.Add(fit, 1, 0);
             card.Controls.Add(heading, 0, 0);
             card.Controls.Add(canvas, 0, 1);
-            card.Controls.Add(Caption("Drag a display to move it. Hold Shift to turn off edge snapping.", 9f), 0, 2);
+            card.Controls.Add(Caption("Drag to move a monitor. Hold Shift for precise placement.", 9f), 0, 2);
             canvas.SelectDisplay += SelectDisplay;
             canvas.DisplayMoved += delegate { RefreshBounds(); Changed(); };
             return card;
@@ -166,13 +551,36 @@ namespace OneKeyboardOneMouse
             sidebar.Padding = new Padding(16, 10, 16, 14);
             scroll.Controls.Add(sidebar);
 
-            if (document.Managed) AddManagedControls(sidebar);
-            AddRow(sidebar, Heading("Display settings", 13f), 31);
+            AddRow(sidebar, Heading("Physical monitor", 13f), 31);
             AddRow(sidebar, displayPicker, 36);
             displayPicker.SelectedIndexChanged += delegate
             {
-                if (!updating) SelectDisplay(displayPicker.SelectedItem as string);
+                var choice = displayPicker.SelectedItem as TileChoice;
+                if (!updating) SelectDisplay(choice == null ? null : choice.Id);
             };
+            if (document.Managed) {
+                AddRow(sidebar, Field("Desktop shown here", desktopSource), 55);
+                desktopSource.DropDownWidth = 435;
+                mirrorHint.UseMnemonic = false;
+                AddRow(sidebar, mirrorHint, 39);
+                desktopSource.SelectionChangeCommitted += delegate {
+                    var choice = desktopSource.SelectedItem as TileChoice;
+                    if (choice == null || choice.Id == document.SourceOf(selected)) return;
+                    document.Assign(selected, choice.Id);
+                    SelectDisplay(selected);
+                    Changed();
+                };
+                var resetActions = Row();
+                resetActions.Controls.Add(swap);
+                swap.Click += delegate {
+                    if (!document.Configured) return;
+                    if (document.SwapEnabled) RunConfiguration("restore");
+                    else RunConfiguration("select_virtual", document.ActiveVirtual.Id);
+                };
+                AddRow(sidebar, resetActions, 39);
+                AddRow(sidebar, swapStatus, 36);
+                AddRow(sidebar, Heading("Position and size", 12f), 29);
+            }
             var geometry = Table(2, 2);
             geometry.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             geometry.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
@@ -193,6 +601,7 @@ namespace OneKeyboardOneMouse
             AddRow(sidebar, displayActions, 41);
             AddRow(sidebar, new Panel { BackColor = Background, Dock = DockStyle.Fill }, 2);
 
+            if (document.Managed) AddManagedControls(sidebar);
             AddRow(sidebar, Heading("Key mappings", 13f), 36);
             AddRow(sidebar, keyHelp, 28);
             keys.View = View.Details;
@@ -234,14 +643,6 @@ namespace OneKeyboardOneMouse
 
         private void AddManagedControls(TableLayoutPanel sidebar)
         {
-            AddRow(sidebar, Heading("Display swap", 13f), 32);
-            AddRow(sidebar, Field("Windows display", windowsDisplay), 54);
-            AddRow(sidebar, Field("Mac display", macDisplay), 54);
-            var swapActions = Row();
-            swapActions.Controls.Add(swap);
-            swap.Click += delegate { ToggleSwap(); };
-            AddRow(sidebar, swapActions, 38);
-            AddRow(sidebar, swapStatus, 34);
             AddRow(sidebar, Heading("Controller priority", 13f), 32);
             AddRow(sidebar, priority, 76);
             var order = Row();
@@ -265,106 +666,88 @@ namespace OneKeyboardOneMouse
             DrawPriority(null);
         }
 
-        private bool SwapEnabled
-        {
-            get
-            {
-                object enabled;
-                return document.Swap != null
-                    && (!document.Swap.TryGetValue("enabled", out enabled) || !Object.Equals(enabled, false));
-            }
-        }
-
         private void RefreshManaged()
         {
+            if (editingConfiguration || canvas.Capture || physical.DroppedDown || virtuals.DroppedDown
+                || displayPicker.DroppedDown || desktopSource.DroppedDown) return;
             try { document.RefreshSnapshot(); }
             catch (System.IO.IOException) { return; }
-            if (!dirty && document.ReloadChanges()) RefreshDisplays(selected);
-            FillDisplays(windowsDisplay, "windows");
-            FillDisplays(macDisplay, "mac");
-            swap.Text = SwapEnabled ? "Stop swap" : "Swap displays";
-            swap.Enabled = SwapEnabled || (windowsDisplay.SelectedItem != null && macDisplay.SelectedItem != null);
-            windowsDisplay.Enabled = macDisplay.Enabled = !SwapEnabled;
+            if (document.ReloadChanges(dirty))
+            {
+                RefreshDisplays(selected);
+                RefreshStatus();
+            }
+            ShowAssignmentStatus();
+        }
+
+        private void ShowAssignmentStatus()
+        {
+            if (!document.Managed) return;
+            bool paused = document.Configured && !document.SwapEnabled && document.ActiveVirtual.HasMapping;
+            swap.Text = paused ? "Reapply saved mapping" : "Restore original displays";
+            swap.Enabled = document.Configured && (paused || document.SwapEnabled);
             string main = document.Snapshot["leader"] as string;
-            swapStatus.Text = SwapEnabled
-                ? (Object.Equals(document.Snapshot["swap_active"], true) ? "Swap running" : "Waiting for both displays")
-                : (main == null ? "No controller available" : "Main device · " + main);
+            swapStatus.Text = dirty ? "Preview · Save and apply to use this layout."
+                : !document.Configured ? "Waiting for configuration support."
+                : paused ? "Original desktops · Saved mapping paused"
+                : document.SwapEnabled ? (Object.Equals(document.Snapshot["swap_active"], true)
+                    ? "Mapping active · Hold Esc to restore" : "Waiting for the selected monitors")
+                : "Original desktops · Main device " + (main ?? "unavailable");
         }
 
         private void DrawPriority(string selectedName)
         {
-            foreach (string name in document.Displays.Keys)
+            foreach (string name in document.Devices.Keys)
                 if (!document.Priority.Contains(name)) document.Priority.Add(name);
-            document.Priority.RemoveAll(name => !document.Displays.ContainsKey(name));
+            document.Priority.RemoveAll(name => !document.Devices.ContainsKey(name));
             priority.Items.Clear();
             priority.Items.AddRange(document.Priority.Cast<object>().ToArray());
             if (selectedName != null) priority.SelectedItem = selectedName;
         }
 
-        private sealed class MonitorChoice
+        private void FillSources()
         {
-            public string Device, Id, Label;
-            public override string ToString() { return Device + " · " + Label; }
+            if (!document.Managed) return;
+            desktopSource.Items.Clear();
+            desktopSource.Enabled = false;
+            mirrorHint.Text = "";
+            if (selected == null) return;
+            foreach (string id in document.OptionsFor(selected))
+            {
+                string label = document.DesktopLabel(selected, id);
+                if (document.Displays.Keys.Any(k => k != selected && document.SourceOf(k) == id))
+                    label += "  ·  Mirror";
+                var choice = new TileChoice { Id = id, Label = label };
+                desktopSource.Items.Add(choice);
+                if (document.SourceOf(selected) == id) desktopSource.SelectedItem = choice;
+            }
+            desktopSource.Enabled = document.Configured && desktopSource.Items.Count > 1;
+            string mirrors = String.Join(", ", document.Mirrors(selected).Select(document.LabelOf));
+            mirrorHint.Text = mirrors.Length > 0 ? "Also shown on " + mirrors + "."
+                : "Choose the same desktop on two monitors to mirror it.";
+            mirrorHint.ForeColor = mirrors.Length > 0 ? Accent : Secondary;
+            ShowAssignmentStatus();
         }
 
-        private void FillDisplays(ComboBox picker, string platform)
+        private sealed class TileChoice
         {
-            var current = picker.SelectedItem as MonitorChoice;
-            string name = current != null ? current.Device : null;
-            string id = current != null ? current.Id : null;
-            if ((SwapEnabled || current == null) && document.Swap != null)
-            {
-                name = document.Swap[platform] as string;
-                id = document.Swap[platform + "_display"] as string;
-            }
-            var options = new List<MonitorChoice>();
-            foreach (var entry in (Dictionary<string, object>)document.Snapshot["devices"])
-            {
-                if (!document.Displays.ContainsKey(entry.Key)) continue;
-                var device = (Dictionary<string, object>)entry.Value;
-                if (!Object.Equals(device["platform"], platform)) continue;
-                foreach (Dictionary<string, object> display in (object[])device["displays"])
-                    options.Add(new MonitorChoice { Device = entry.Key, Id = (string)display["id"], Label = (string)display["label"] });
-            }
-            var previous = picker.Items.Cast<MonitorChoice>();
-            if (!previous.Select(choice => choice.Device + "\n" + choice.Id).SequenceEqual(options.Select(choice => choice.Device + "\n" + choice.Id)))
-            {
-                picker.Items.Clear();
-                picker.Items.AddRange(options.Cast<object>().ToArray());
-            }
-            var selectedDisplay = picker.Items.Cast<MonitorChoice>().FirstOrDefault(choice => choice.Device == name && choice.Id == id);
-            if (selectedDisplay != null) picker.SelectedItem = selectedDisplay;
-            else if (picker.Items.Count > 0) picker.SelectedIndex = 0;
-        }
-
-        private void ToggleSwap()
-        {
-            var previous = document.Swap;
-            if (SwapEnabled)
-            {
-                document.Swap = new Dictionary<string, object>(previous);
-                document.Swap["enabled"] = false;
-            }
-            else
-            {
-                var w = windowsDisplay.SelectedItem as MonitorChoice;
-                var m = macDisplay.SelectedItem as MonitorChoice;
-                if (w == null || m == null) return;
-                document.Swap = new Dictionary<string, object> {
-                    { "windows", w.Device }, { "windows_display", w.Id },
-                    { "mac", m.Device }, { "mac_display", m.Id }, { "enabled", true },
-                };
-            }
-            if (!SaveLayout()) document.Swap = previous;
-            RefreshManaged();
+            internal string Id, Label;
+            public override string ToString() { return Label; }
         }
 
         private void RefreshDisplays(string desired)
         {
-            if (document.Managed) DrawPriority(priority.SelectedItem as string);
+            monitorHeading.Text = !document.Managed ? "Physical monitors" :
+                String.Format("Physical monitors  ·  {0} online", document.Displays.Count)
+                + (document.OfflineCount > 0 ? "  ·  " + document.OfflineCount + " offline" : "");
+            if (document.Managed)
+            {
+                RefreshConfigurations();
+                DrawPriority(priority.SelectedItem as string);
+            }
             updating = true;
             displayPicker.Items.Clear();
-            displayPicker.Items.AddRange(document.Displays.Keys.Cast<object>().ToArray());
+            displayPicker.Items.AddRange(document.Displays.Keys.Select(id => (object)new TileChoice { Id = id, Label = document.LabelOf(id) }).ToArray());
             updating = false;
             SelectDisplay(desired);
             canvas.Fit();
@@ -372,15 +755,16 @@ namespace OneKeyboardOneMouse
 
         private void SelectDisplay(string name)
         {
-            if (name != null && !document.Displays.ContainsKey(name)) name = document.Displays.Keys.FirstOrDefault();
+            if (name == null || !document.Displays.ContainsKey(name)) name = document.Displays.Keys.FirstOrDefault();
             selected = name;
             updating = true;
-            displayPicker.SelectedItem = name;
+            displayPicker.SelectedItem = displayPicker.Items.Cast<TileChoice>().FirstOrDefault(choice => choice.Id == name);
             updating = false;
+            FillSources();
             canvas.SelectedName = name;
             canvas.Invalidate();
-            removeDisplay.Enabled = name != null && name != document.Home;
-            keyHelp.Text = name == null ? "Select a display to edit its mappings." : "Applied when controlling " + name + ".";
+            removeDisplay.Enabled = name != null && name != document.Home && !document.IsMonitor(name);
+            keyHelp.Text = name == null ? "Select a display to edit its mappings." : "Applied when controlling " + document.DeviceOf(document.SourceOf(name)) + ".";
             RefreshBounds();
             RefreshMappings(null);
         }
@@ -425,14 +809,14 @@ namespace OneKeyboardOneMouse
                 cancel.DialogResult = DialogResult.Cancel;
                 add.Click += delegate {
                     string label = name.Text.Trim();
-                    if (!Regex.IsMatch(label, "^[A-Za-z0-9_-]+$") || document.Displays.ContainsKey(label))
+                    if (!Regex.IsMatch(label, "^[A-Za-z0-9_-]+$") || document.Devices.ContainsKey(label))
                     {
                         MessageBox.Show(dialog, "Use an unused label containing letters, digits, hyphens, or underscores.", "Device label");
                         return;
                     }
                     Rectangle existing = document.Displays.Count == 0 ? new Rectangle(-1920, 0, 1920, 1080)
                         : document.Displays.Values.OrderByDescending(rect => rect.Right).First();
-                    document.Displays.Add(label, new Rectangle(existing.Right, existing.Y, 1920, 1080));
+                    document.AddDevice(label, new Rectangle(existing.Right, existing.Y, 1920, 1080));
                     RefreshDisplays(label);
                     Changed();
                     dialog.DialogResult = DialogResult.OK;
@@ -455,7 +839,7 @@ namespace OneKeyboardOneMouse
                 string path = Path.Combine(state, "peers.json");
                 if (File.Exists(path))
                     return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path)).Keys
-                        .Where(name => !document.Displays.ContainsKey(name)).OrderBy(name => name).ToArray();
+                        .Where(name => !document.Devices.ContainsKey(name)).OrderBy(name => name).ToArray();
             }
             catch (IOException) { }
             catch (ArgumentException) { }
@@ -464,11 +848,10 @@ namespace OneKeyboardOneMouse
 
         private void RemoveDisplay()
         {
-            if (selected == null || selected == document.Home) return;
+            if (selected == null || selected == document.Home || document.IsMonitor(selected)) return;
             if (document.Swap != null && (Object.Equals(document.Swap["windows"], selected)
                 || Object.Equals(document.Swap["mac"], selected))) document.Swap = null;
-            document.Displays.Remove(selected);
-            document.Mappings.Remove(selected);
+            document.RemoveDevice(selected);
             RefreshDisplays(document.Displays.Keys.FirstOrDefault());
             Changed();
         }
@@ -487,8 +870,6 @@ namespace OneKeyboardOneMouse
             AddOptions(127, "Volume Mute", "Volume Up", "Volume Down");
             AddOptions(4, "ABCDEFGHIJKLMNOPQRSTUVWXYZ".Select(ch => ch.ToString()).ToArray());
             AddOptions(30, "1234567890".Select(ch => ch.ToString()).ToArray());
-            foreach (var key in document.Mappings.Values.SelectMany(map => map).SelectMany(pair => new[] { pair.Key, pair.Value }))
-                if (!choices.ContainsKey(key)) AddOptions(key, "HID " + key);
         }
 
         private void AddOptions(int start, params string[] names)
@@ -507,8 +888,10 @@ namespace OneKeyboardOneMouse
             keys.BeginUpdate();
             keys.Items.Clear();
             if (selected != null)
-                foreach (var pair in document.ForDisplay(selected))
+                foreach (var pair in document.ForDisplay(document.SourceOf(selected)))
                 {
+                    if (!choices.ContainsKey(pair.Key)) AddOptions(pair.Key, "HID " + pair.Key);
+                    if (!choices.ContainsKey(pair.Value)) AddOptions(pair.Value, "HID " + pair.Value);
                     var row = new ListViewItem(new[] { choices[pair.Key].Name, choices[pair.Value].Name }) { Tag = pair.Key };
                     keys.Items.Add(row);
                     if (keep.HasValue && pair.Key == keep.Value) row.Selected = true;
@@ -524,7 +907,7 @@ namespace OneKeyboardOneMouse
             {
                 int code = (int)keys.SelectedItems[0].Tag;
                 from.SelectedItem = choices[code];
-                to.SelectedItem = choices[document.ForDisplay(selected)[code]];
+                to.SelectedItem = choices[document.ForDisplay(document.SourceOf(selected))[code]];
             }
             RefreshMappingButtons();
         }
@@ -540,7 +923,7 @@ namespace OneKeyboardOneMouse
             if (!setMapping.Enabled) return;
             int source = ((KeyOption)from.SelectedItem).Code;
             int destination = ((KeyOption)to.SelectedItem).Code;
-            document.ForDisplay(selected)[source] = destination;
+            document.ForDisplay(document.SourceOf(selected))[source] = destination;
             RefreshMappings(source);
             Changed();
         }
@@ -548,12 +931,12 @@ namespace OneKeyboardOneMouse
         private void RemoveMapping()
         {
             if (!removeMapping.Enabled) return;
-            document.ForDisplay(selected).Remove((int)keys.SelectedItems[0].Tag);
+            document.ForDisplay(document.SourceOf(selected)).Remove((int)keys.SelectedItems[0].Tag);
             RefreshMappings(null);
             Changed();
         }
 
-        private void Changed() { dirty = true; RefreshStatus(); }
+        private void Changed() { dirty = true; ShowAssignmentStatus(); RefreshStatus(); }
 
         private void RefreshStatus()
         {
@@ -570,6 +953,7 @@ namespace OneKeyboardOneMouse
             try { document.Save(); }
             catch (Exception error) { MessageBox.Show(this, error.Message, "Layout could not be saved", MessageBoxButtons.OK, MessageBoxIcon.Error); return false; }
             dirty = false;
+            if (document.Managed) RefreshDisplays(selected);
             RefreshStatus();
             bool requested = false;
             try

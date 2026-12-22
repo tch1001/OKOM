@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace OneKeyboardOneMouse
@@ -93,22 +94,35 @@ namespace OneKeyboardOneMouse
             }
 
             if (view.Width < 52 || view.Height < 34) return;
+            string label = document.LabelOf(name);
             var text = Rectangle.Inflate(view, -10, -4);
-            var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
+            var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
             Color heading = Color.FromArgb(21, 43, 77);
             using (var title = new Font("Segoe UI Semibold", 12f))
             using (var detail = new Font("Segoe UI", 9f))
             {
                 if (view.Height < 69)
                 {
-                    TextRenderer.DrawText(graphics, name, title, text, heading, flags);
+                    TextRenderer.DrawText(graphics, label, title, text, heading, flags);
                     return;
                 }
                 int middle = view.Y + view.Height / 2;
-                TextRenderer.DrawText(graphics, name, title, new Rectangle(text.X, middle - 24, text.Width, 27), heading, flags);
+                int offset = document.Managed ? 10 : 0;
+                TextRenderer.DrawText(graphics, label, title, new Rectangle(text.X, middle - 24 - offset, text.Width, 27), heading, flags);
                 TextRenderer.DrawText(graphics, rect.Width + " × " + rect.Height, detail,
-                    new Rectangle(text.X, middle + 1, text.Width, 23), Color.FromArgb(64, 86, 116), flags);
-                if (name == "brick" && view.Height > 105)
+                    new Rectangle(text.X, middle + 1 - offset, text.Width, 21), Color.FromArgb(64, 86, 116), flags);
+                if (document.Managed)
+                {
+                    string desktop = document.SourceOf(name);
+                    bool mirrored = document.Mirrors(name).Any();
+                    string caption = (mirrored ? "Mirror · " : "") + document.DesktopLabel(name, desktop);
+                    TextRenderer.DrawText(graphics, caption, detail,
+                        new Rectangle(text.X, middle + 12, text.Width, 22),
+                        mirrored ? Color.FromArgb(0, 109, 106) :
+                            desktop == name ? Color.FromArgb(64,86,116) : Color.FromArgb(15,83,184), flags);
+                }
+                else if (name == "brick" && view.Height > 105)
                     TextRenderer.DrawText(graphics, "This PC", detail, new Rectangle(text.X, view.Bottom - 30, text.Width, 24), heading, flags);
             }
         }

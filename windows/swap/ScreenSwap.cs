@@ -27,8 +27,11 @@ internal sealed class ScreenSwap : Form
     private static readonly string StatePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "one-keyboard-one-mouse");
     private readonly bool launchManaged = Environment.GetEnvironmentVariable("OKOM_SWAP_MANAGED") == "1";
-    private readonly System.Windows.Forms.Timer managed = new System.Windows.Forms.Timer { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer managed = new System.Windows.Forms.Timer { Interval = 250 };
+    private static readonly string Heartbeat = Path.Combine(StatePath, "screen-swap-helper.txt");
+    private DateTime nextHeartbeat;
     private string currentRequest;
+    private string fallbackReason;
     private DateTime nextConnection;
     private Session active;
 
@@ -36,6 +39,8 @@ internal sealed class ScreenSwap : Form
     {
         public string peer { get; set; }
         public string display { get; set; }
+        public string capture_display { get; set; }
+        public string codec { get; set; }
         public bool show_cursor { get; set; }
     }
 
@@ -128,9 +133,15 @@ internal sealed class ScreenSwap : Form
         Controls.Add(panel);
         start.Click += delegate { BeginSwap(); };
         stop.Click += delegate { EndSwap("Swap stopped."); };
-        FormClosing += delegate { managed.Stop(); EndSwap(null); };
+        FormClosing += delegate {
+            managed.Stop();
+            EndSwap(null);
+            try { File.Delete(Heartbeat); }
+            catch (IOException) {}
+            catch (UnauthorizedAccessException) {}
+        };
         managed.Tick += delegate { CheckRequest(); };
-        if (launchManaged) Handle.ToInt64();
+        if (launchManaged) { Handle.ToInt64(); BeginInvoke((Action)CheckRequest); }
         managed.Start();
     }
 
@@ -142,12 +153,21 @@ internal sealed class ScreenSwap : Form
     private void CheckRequest()
     {
         Request request = null;
+        string key = null;
         try
         {
-            File.WriteAllText(Path.Combine(StatePath, "screen-swap-helper.txt"), "");
+            if (DateTime.UtcNow >= nextHeartbeat)
+            {
+                File.WriteAllText(Heartbeat, "");
+                nextHeartbeat = DateTime.UtcNow.AddSeconds(1);
+            }
             string path = Path.Combine(StatePath, "screen-swap-command.json");
             if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromSeconds(4))
-                request = new JavaScriptSerializer().Deserialize<Request>(File.ReadAllText(path));
+            {
+                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(file)) key = reader.ReadToEnd();
+                request = new JavaScriptSerializer().Deserialize<Request>(key);
+            }
         }
         catch (IOException) {}
         catch (UnauthorizedAccessException) {}
@@ -161,25 +181,30 @@ internal sealed class ScreenSwap : Form
             if (launchManaged) Close();
             return;
         }
-        string key = request.peer + "\n" + request.display + "\n" + request.show_cursor;
+        // Compare the entire deterministic request. Rotations and mirrors
+        // can change even when the selected Windows screen stays the same.
         if (currentRequest != key)
         {
             EndSwap(null);
             currentRequest = key;
+            fallbackReason = null;
             nextConnection = DateTime.MinValue;
         }
         if (active != null || DateTime.UtcNow < nextConnection) return;
         var display = Screen.AllScreens.FirstOrDefault(screen => screen.DeviceName == request.display);
-        if (display == null)
+        var source = String.IsNullOrEmpty(request.capture_display) ? display :
+            Screen.AllScreens.FirstOrDefault(screen => screen.DeviceName == request.capture_display);
+        if (display == null || source == null)
         {
             status.Text = "The selected Windows display is disconnected.";
             return;
         }
         nextConnection = DateTime.UtcNow.AddSeconds(2);
-        BeginSwap(display, request.peer, request.show_cursor);
+        BeginSwap(display, request.peer, request.show_cursor, source, request.codec);
     }
 
-    private async void BeginSwap(Screen selected = null, string peer = null, bool showCursor = true)
+    private async void BeginSwap(Screen selected = null, string peer = null, bool showCursor = true,
+        Screen source = null, string requestedCodec = null)
     {
         if (active != null || displays.SelectedIndex < 0) return;
         string tokenPath = Path.Combine(StatePath, "screen-swap-token");
@@ -188,7 +213,10 @@ internal sealed class ScreenSwap : Form
         catch (IOException) { status.Text = "The display swap pairing file is missing."; return; }
         if (token.Length != 32 || !token.All(Uri.IsHexDigit)) { status.Text = "The display swap pairing file is invalid."; return; }
 
-        var session = new Session((selected ?? screens[displays.SelectedIndex]).Bounds, peer, showCursor, EndSwap);
+        selected = selected ?? screens[displays.SelectedIndex];
+        var session = new Session(selected.Bounds, (source ?? selected).Bounds, peer, showCursor,
+            requestedCodec, fallbackReason, EndSwap);
+        session.RequestKey = currentRequest;
         active = session;
         start.Enabled = false;
         displays.Enabled = false;
@@ -196,25 +224,42 @@ internal sealed class ScreenSwap : Form
         status.Text = "Connecting to the Mac…";
         try
         {
-            await Task.Run(() => session.Connect(token));
+            int direction = await Task.Run(() => session.Connect(token));
             if (active != session) return;
+            if (direction == 0x77)
+            {
+                // The Windows desktop stays on its own panel. Transmit a copy
+                // without placing a viewer or starting a second input target.
+                session.StartMirror();
+                Task send = Task.Run(() => session.SendFrames());
+                Task disconnected = Task.Run(() => session.WaitForClose());
+                await (await Task.WhenAny(send, disconnected));
+                if (active == session) EndSwap("Mac ended mirroring.");
+                return;
+            }
             session.Viewer.FormClosed += delegate { if (active == session) EndSwap("Swap stopped."); };
-            session.Viewer.Show();
+            // Configure exclusion before revealing the first decoded image.
             if (!SetLayeredWindowAttributes(session.Viewer.Handle, 0, 255, 2))
                 throw new InvalidOperationException("Windows could not make the viewer click-through.");
             if (!SetWindowDisplayAffinity(session.Viewer.Handle, 0x11)) throw new InvalidOperationException("Windows could not exclude the viewer from the capture.");
             Hide();
             session.StartViewer();
-            Task capture = Task.Run(() => session.SendFrames());
             Task playback = Task.Run(() => session.ReceiveFrames());
             Task decode = Task.Run(() => session.DecodeFrames());
-            Task complete = await Task.WhenAny(capture, playback, decode);
+            Task complete = direction == 0x76 ? await Task.WhenAny(playback, decode)
+                : await Task.WhenAny(Task.Run(() => session.SendFrames()), playback, decode);
             await complete;
             if (active == session) EndSwap("Mac stopped the swap.");
         }
         catch (Exception error)
         {
-            if (active == session) EndSwap(error.InnerException == null ? error.Message : error.InnerException.Message);
+            if (active == session)
+            {
+                // The next connection still uses OKV, but with a zero codec
+                // mask. Keep that fallback until the user changes the request.
+                if (error is VideoPipe.Failure) fallbackReason = error.Message;
+                EndSwap(error.InnerException == null ? error.Message : error.InnerException.Message);
+            }
         }
     }
 
@@ -233,8 +278,58 @@ internal sealed class ScreenSwap : Form
         }
     }
 
-    private sealed class ClickThroughViewer : Form
+    private sealed class DesktopViewer : Form
     {
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+        internal void MaintainCoverage(Rectangle display)
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            // Only move our own non-activating viewer. Leave foreground
+            // ownership with the actual Windows application underneath.
+            if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 4);
+            IntPtr above = Handle;
+            for (int i = 0; i < 32; i++)
+            {
+                above = GetWindow(above, 3); // GW_HWNDPREV
+                if (above == IntPtr.Zero) break;
+                NativeRect r;
+                if (!IsWindowVisible(above) || !GetWindowRect(above, out r) ||
+                    !display.IntersectsWith(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom))) continue;
+                SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 1 | 2 | 16 | 512);
+                return;
+            }
+        }
+        private const int ExStyle = -20, Transparent = 0x20;
+        private bool passThrough = true;
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern int GetStyle(IntPtr window, int index);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+        private static extern int SetStyle(IntPtr window, int index, int value);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+
+        // Changing capture or cursor visibility alone still lets Windows hit
+        // test apps behind the video, including taskbar icons and tooltips.
+        // Keep the viewer non-activating and excluded from outgoing frames.
+        internal void RouteToWindows(bool enabled)
+        {
+            if (enabled == passThrough || !IsHandleCreated || IsDisposed) return;
+            int style = GetStyle(Handle, ExStyle);
+            if (style == 0) return;
+            int next = enabled ? style | Transparent : style & ~Transparent;
+            if (style != next && SetStyle(Handle, ExStyle, next) == 0) return;
+            passThrough = enabled;
+            const uint noSize = 1, noMove = 2, noZOrder = 4, noActivate = 16, frameChanged = 32;
+            SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, noSize | noMove | noZOrder | noActivate | frameChanged);
+        }
+
         protected override bool ShowWithoutActivation { get { return true; } }
 
         protected override CreateParams CreateParams
@@ -242,10 +337,10 @@ internal sealed class ScreenSwap : Form
             get
             {
                 const int layered = 0x00080000;
-                const int transparent = 0x00000020;
                 const int noActivate = 0x08000000;
                 CreateParams parameters = base.CreateParams;
-                parameters.ExStyle |= layered | transparent | noActivate;
+                parameters.ExStyle |= layered | noActivate | 0x80; // tool window, absent from task switching
+                if (passThrough) parameters.ExStyle |= Transparent;
                 return parameters;
             }
         }
@@ -259,6 +354,8 @@ internal sealed class ScreenSwap : Form
             public long id { get; set; }
             public int steps { get; set; }
             public string action { get; set; }
+            public int[] selection { get; set; }
+            public int[] anchor { get; set; }
         }
 
         private delegate bool VisitWindow(IntPtr window, IntPtr data);
@@ -280,6 +377,8 @@ internal sealed class ScreenSwap : Form
         private readonly List<IntPtr> windows = new List<IntPtr>();
         private readonly string requestPath = Path.Combine(StatePath, "screen-swap-switcher.json");
         private readonly Rectangle display;
+        private readonly ProjectedApps apps;
+        private bool taskPicker;
         private string previous;
         private long current;
         private DateTime updated;
@@ -298,6 +397,21 @@ internal sealed class ScreenSwap : Form
         internal WindowSwitcher(Rectangle display)
         {
             this.display = display;
+            apps = new ProjectedApps(display);
+            list.MouseClick += delegate(object sender, MouseEventArgs e) {
+                int index = list.IndexFromPoint(e.Location);
+                if (taskPicker && index >= 0 && index < windows.Count) { Hide(); ActivateWindow(windows[index]); }
+            };
+            list.KeyDown += delegate(object sender, KeyEventArgs e) {
+                if (!taskPicker) return;
+                if (e.KeyCode == Keys.Escape) Hide();
+                if (e.KeyCode == Keys.Enter && list.SelectedIndex >= 0) {
+                    var selected = windows[list.SelectedIndex];
+                    Hide();
+                    ActivateWindow(selected);
+                }
+            };
+            Deactivate += delegate { if (taskPicker) Hide(); };
             ShowInTaskbar = false;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -314,7 +428,19 @@ internal sealed class ScreenSwap : Form
             catch (UnauthorizedAccessException) {}
         }
 
-        internal void Poll()
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && apps != null) apps.Dispose();
+            base.Dispose(disposing);
+        }
+
+        internal void Dismiss()
+        {
+            if (Visible) Hide();
+            if (apps.Visible) apps.Hide();
+        }
+
+        internal void Poll(VideoPictureBox picture)
         {
             if (Visible && (DateTime.UtcNow - updated).TotalSeconds >= 12) Hide();
             string contents;
@@ -327,14 +453,31 @@ internal sealed class ScreenSwap : Form
             try { request = json.Deserialize<Request>(contents); }
             catch (ArgumentException) { return; }
             catch (InvalidOperationException) { return; }
-            if (request == null || request.id == 0 || request.action == "cancel") { Hide(); return; }
-            if (request.action == "apps")
-            {
-                Hide();
-                try { Process.Start("explorer.exe", "shell:AppsFolder"); }
-                catch (System.ComponentModel.Win32Exception error) { Trace.WriteLine(error.Message); }
+            if (request == null || request.id == 0 || request.action == "cancel") {
+                Dismiss();
+                picture.SelectRegion(null, null);
                 return;
             }
+            if (request.action == "region")
+            {
+                Dismiss();
+                int[] r = request.selection;
+                picture.SelectRegion(r != null && r.Length == 4
+                    ? (Rectangle?)new Rectangle(r[0], r[1], r[2], r[3]) : null, request.anchor);
+                return;
+            }
+            if (request.action == "apps" || request.action == "search")
+            {
+                Hide();
+                if (apps.Visible && request.action == "apps") { apps.Hide(); return; }
+                apps.Open();
+                ActivateWindow(apps.Handle);
+                apps.FocusSearch();
+                return;
+            }
+            if (apps.Visible) apps.Hide();
+            if (request.action == "tasks" && Visible && taskPicker) { Hide(); return; }
+            taskPicker = request.action == "tasks";
             if (request.id != current)
             {
                 current = request.id;
@@ -346,6 +489,7 @@ internal sealed class ScreenSwap : Form
             updated = DateTime.UtcNow;
             if (request.action == "select") { Hide(); ActivateWindow(windows[index]); }
             else if (!Visible) Show();
+            if (taskPicker) { ActivateWindow(Handle); list.Focus(); }
         }
 
         private void Populate()
@@ -359,7 +503,8 @@ internal sealed class ScreenSwap : Form
                 var title = new StringBuilder(256);
                 if (GetWindowText(window, title, title.Capacity) == 0) return true;
                 string name = title.ToString();
-                if (name != "OKOM Display Swap" && !name.EndsWith("Esc to stop", StringComparison.Ordinal))
+                if (name != "OKOM Display Swap" && name != "OKOM Apps" && name != "OKOM Progress"
+                    && !name.EndsWith("Esc to stop", StringComparison.Ordinal))
                     found.Add(new KeyValuePair<IntPtr, string>(window, name));
                 return true;
             }, IntPtr.Zero);
@@ -393,45 +538,113 @@ internal sealed class ScreenSwap : Form
 
     private sealed class VideoPictureBox : PictureBox
     {
+        private Rectangle imageArea;
+        private Point? anchor;
+        private Point pointer;
+
+        internal void SelectRegion(Rectangle? screenArea, int[] start)
+        {
+            imageArea = screenArea.HasValue
+                ? Rectangle.Intersect(ClientRectangle, RectangleToClient(screenArea.Value))
+                : Rectangle.Empty;
+            anchor = start != null && start.Length == 2
+                ? (Point?)PointToClient(new Point(start[0], start[1])) : null;
+            Cursor = imageArea.IsEmpty ? Cursors.Default : Cursors.Cross;
+            if (ClientRectangle.Contains(PointToClient(System.Windows.Forms.Cursor.Position)))
+                System.Windows.Forms.Cursor.Current = Cursor;
+            UpdateRegion();
+            Invalidate();
+        }
+
+        internal void UpdateRegion()
+        {
+            if (imageArea.IsEmpty) return;
+            Point next = PointToClient(System.Windows.Forms.Cursor.Position);
+            if (next == pointer) return;
+            pointer = next;
+            Invalidate();
+        }
+
+        private void PaintRegion(Graphics graphics)
+        {
+            if (imageArea.IsEmpty) return;
+            Rectangle box = Rectangle.Empty;
+            if (anchor.HasValue)
+            {
+                Point a = anchor.Value;
+                box = Rectangle.Intersect(imageArea, Rectangle.FromLTRB(
+                    Math.Min(a.X, pointer.X), Math.Min(a.Y, pointer.Y),
+                    Math.Max(a.X, pointer.X) + 1, Math.Max(a.Y, pointer.Y) + 1));
+            }
+            using (var shade = new SolidBrush(Color.FromArgb(80, Color.Black)))
+            using (var outside = new Region(imageArea))
+            {
+                if (!box.IsEmpty) outside.Exclude(box);
+                graphics.FillRegion(shade, outside);
+            }
+            if (!box.IsEmpty)
+                graphics.DrawRectangle(Pens.White, box.X, box.Y, box.Width - 1, box.Height - 1);
+            string label = box.IsEmpty ? "Drag to capture   ·   Esc to cancel"
+                : box.Width + " × " + box.Height;
+            Size size = TextRenderer.MeasureText(label, Font);
+            int left = Math.Max(imageArea.Left, Math.Min(pointer.X + 16, imageArea.Right - size.Width - 12));
+            int top = Math.Max(imageArea.Top, Math.Min(pointer.Y + 16, imageArea.Bottom - size.Height - 8));
+            graphics.FillRectangle(Brushes.Black, left, top, size.Width + 12, size.Height + 8);
+            TextRenderer.DrawText(graphics, label, Font, new Point(left + 6, top + 4), Color.White);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             CompositingMode previous = e.Graphics.CompositingMode;
             try
             {
-                // JPEG pixels are opaque. Upscaling still needs the usual edge blending.
+                // Video pixels are opaque. Upscaling still needs the usual edge blending.
                 if (Image != null && Math.Min(ClientSize.Width / (double)Image.Width,
                     ClientSize.Height / (double)Image.Height) <= 1)
                     e.Graphics.CompositingMode = CompositingMode.SourceCopy;
                 base.OnPaint(e);
             }
             finally { e.Graphics.CompositingMode = previous; }
+            PaintRegion(e.Graphics);
         }
     }
 
     private sealed class Session : IDisposable
     {
         private readonly Rectangle bounds;
+        private readonly Rectangle captureBounds;
+        private readonly string ffmpeg = Environment.GetEnvironmentVariable("OKOM_FFMPEG");
+        private readonly int codecMask;
+        private readonly string fallback;
+        private int codec;
+        private volatile string encoderName;
+        private readonly VideoStats stats = new VideoStats();
         private readonly TcpClient socket = new TcpClient();
-        private readonly PictureBox picture = new VideoPictureBox { Dock = DockStyle.Fill, BackColor = Color.Black, SizeMode = PictureBoxSizeMode.Zoom };
+        private readonly VideoPictureBox picture = new VideoPictureBox { Dock = DockStyle.Fill, BackColor = Color.Black, SizeMode = PictureBoxSizeMode.Zoom };
         private readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer { Interval = 25 };
         private readonly object frames = new object();
         private readonly string leasePath = Path.Combine(StatePath, "screen-swap-input.json");
         private readonly string targetPath = Path.Combine(StatePath, "screen-swap-target.json");
-        private readonly string cursorPath = Path.Combine(StatePath, "screen-swap-cursor");
+        private readonly EventWaitHandle videoCursor;
         private readonly string peer;
         private readonly bool integrated;
         private readonly bool showCursor;
         private bool magnificationReady;
         private bool cursorHidden;
-        private bool pointerOnVideo;
+        private bool mirror;
         private readonly WindowSwitcher switcher;
-        private volatile bool drawProjectedCursor;
+        private readonly TaskbarTargets taskbar;
+        private long nextCoverage;
+        private bool wasProjected;
+        internal string RequestKey;
+        private static readonly string ReadyPath = Path.Combine(StatePath, "screen-swap-ready.txt");
+        private bool ready;
         private readonly Stopwatch leaseClock = Stopwatch.StartNew();
         private long nextRenewal;
         private long escapeSince = -1;
         private bool wroteLease;
-        // A complete JPEG can replace any older JPEG without a reference frame.
-        // Keep at most one waiting for decode and one waiting for the UI.
+        // A complete JPEG can replace an older JPEG. Predictive streams retain
+        // all references. Only decoded images may be skipped before display.
         private sealed class Frame
         {
             internal byte[] Bytes;
@@ -442,16 +655,27 @@ internal sealed class ScreenSwap : Form
         private readonly Stack<Frame> recycled = new Stack<Frame>();
         private Frame pending, latest, displayed;
         private volatile bool closed;
-        internal readonly Form Viewer;
+        internal readonly DesktopViewer Viewer;
 
-        internal Session(Rectangle bounds, string peer, bool showCursor, Action<string> stop)
+        internal Session(Rectangle bounds, Rectangle captureBounds, string peer, bool showCursor,
+            string requestedCodec, string fallback, Action<string> stop)
         {
             this.bounds = bounds;
+            this.captureBounds = captureBounds;
+            codecMask = VideoPipe.Mask(requestedCodec, ffmpeg, fallback != null);
+            this.fallback = fallback ?? (codecMask == 0 ? "FFmpeg not found." : null);
             this.peer = peer ?? "mac";
             integrated = peer != null;
             if (integrated) switcher = new WindowSwitcher(bounds);
+            if (integrated && bounds == captureBounds) taskbar = new TaskbarTargets(bounds);
             this.showCursor = showCursor;
-            Viewer = new ClickThroughViewer { Bounds = bounds, StartPosition = FormStartPosition.Manual,
+            if (integrated && showCursor)
+            {
+                try { videoCursor = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\OneKeyboardOneMouse.VideoCursor"); }
+                catch (UnauthorizedAccessException) {}
+                catch (WaitHandleCannotBeOpenedException) {}
+            }
+            Viewer = new DesktopViewer { Bounds = bounds, StartPosition = FormStartPosition.Manual,
                 FormBorderStyle = FormBorderStyle.None, BackColor = Color.Black,
                 TopMost = true, ShowInTaskbar = false, Text = "Mac display · F12 to switch control · Esc to stop" };
             Viewer.Controls.Add(picture);
@@ -468,7 +692,15 @@ internal sealed class ScreenSwap : Form
                 }
                 else escapeSince = -1;
                 UpdateCursor();
-                if (switcher != null) switcher.Poll();
+                if (integrated && stats.Due) PublishStats();
+                if (switcher != null) switcher.Poll(picture);
+                picture.UpdateRegion();
+                if (integrated && !mirror && picture.Image != null && leaseClock.ElapsedMilliseconds >= nextCoverage)
+                {
+                    nextCoverage = leaseClock.ElapsedMilliseconds + 120;
+                    Viewer.MaintainCoverage(bounds);
+                }
+                if (mirror && firstSent) MarkReady();
                 if (picture.Image == null || leaseClock.ElapsedMilliseconds < nextRenewal) return;
                 try { RenewLease(picture.Image.Size); }
                 catch (IOException error) { stop("Could not enable swap controls. " + error.Message); }
@@ -478,17 +710,13 @@ internal sealed class ScreenSwap : Form
 
         private void UpdateCursor()
         {
-            if (!integrated || picture.Image == null) return;
+            if (!integrated || (!mirror && picture.Image == null)) return;
+            UpdateHover();
             bool onDisplay = bounds.Contains(Cursor.Position);
-            if (showCursor)
-            {
-                try { pointerOnVideo = File.ReadAllText(cursorPath) == "video"; }
-                catch (IOException) {}
-                catch (UnauthorizedAccessException) {}
-            }
-            bool onVideo = showCursor && onDisplay && pointerOnVideo;
-            drawProjectedCursor = onVideo;
-            bool hide = onDisplay && (!showCursor || onVideo);
+            // The input controller owns visibility when the keyboard and mouse
+            // are on Windows. Here we only hide a receiving PC's local pointer.
+            if (showCursor || mirror) return;
+            bool hide = onDisplay;
             if (!hide && !cursorHidden) return;
             if (!magnificationReady) magnificationReady = MagInitialize();
             if (magnificationReady && MagShowSystemCursor(!hide)) cursorHidden = hide;
@@ -500,8 +728,10 @@ internal sealed class ScreenSwap : Form
             var display = new { x = bounds.Left, y = bounds.Top, width = bounds.Width, height = bounds.Height };
             WriteAtomically(targetPath, serializer.Serialize(display));
             WriteAtomically(leasePath, serializer.Serialize(new {
-                peer, display, image_width = image.Width, image_height = image.Height, integrated
+                peer, display, image_width = image.Width, image_height = image.Height, integrated,
+                buttons = taskbar == null ? null : taskbar.Current
             }));
+            if (taskbar != null) taskbar.Refresh();
             wroteLease = true;
             nextRenewal = leaseClock.ElapsedMilliseconds + 1000;
         }
@@ -514,7 +744,7 @@ internal sealed class ScreenSwap : Form
             else File.Move(temporary, path);
         }
 
-        internal void Connect(string token)
+        internal int Connect(string token)
         {
             socket.Connect(IPAddress.Loopback, LocalPort);
             socket.NoDelay = true;
@@ -523,25 +753,68 @@ internal sealed class ScreenSwap : Form
             NetworkStream stream = socket.GetStream();
             byte[] secret = Encoding.ASCII.GetBytes(token);
             stream.Write(secret, 0, secret.Length);
-            if (stream.ReadByte() != 0x79) throw new IOException("The Mac is not accepting a swap. Choose Start Swap on the Mac first.");
+            int response = VideoPipe.Negotiate(stream, codecMask, out codec);
             socket.ReceiveTimeout = 0;
+            return response;
         }
 
-        internal void StartViewer() { refresh.Start(); }
+        private void PublishStats()
+        {
+            try
+            {
+                WriteAtomically(Path.Combine(StatePath, "screen-swap-codec.json"),
+                    stats.Snapshot(codec, encoderName, fallback));
+            }
+            catch (IOException) {}
+            catch (UnauthorizedAccessException) {}
+        }
+
+        internal void StartViewer() { if (integrated) PublishStats(); refresh.Start(); }
+        private volatile bool firstSent;
+        private void MarkReady()
+        {
+            if (ready || !integrated || RequestKey == null || closed) return;
+            try { WriteAtomically(ReadyPath, RequestKey); ready = true; }
+            catch (IOException) {}
+            catch (UnauthorizedAccessException) {}
+        }
+        internal void StartMirror() { mirror = true; UpdateCursor(); StartViewer(); }
+        internal void WaitForClose() { socket.GetStream().ReadByte(); }
+
+        private void UpdateHover()
+        {
+            // Remote input is forwarded by the controller before hit testing.
+            // When Windows receives input from the Mac it still needs ordinary
+            // click-through for the injected mouse events.
+            if (!closed && !mirror && integrated && showCursor && videoCursor != null)
+            {
+                bool projected = CanDrawCursor();
+                if (wasProjected && !projected) switcher.Dismiss();
+                wasProjected = projected;
+                Viewer.RouteToWindows(projected);
+            }
+        }
+
+        private bool CanDrawCursor()
+        {
+            if (!integrated) return showCursor;
+            try { return !closed && videoCursor != null && videoCursor.WaitOne(0); }
+            catch (ObjectDisposedException) { return false; }
+        }
 
         private void DrawCursor(Graphics graphics)
         {
             var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
             IconInfo icon;
             if (!GetCursorInfo(ref cursor) || (cursor.Flags & 1) == 0 ||
-                !bounds.Contains(cursor.Location) || !GetIconInfo(cursor.Cursor, out icon)) return;
+                !captureBounds.Contains(cursor.Location) || !CanDrawCursor() || !GetIconInfo(cursor.Cursor, out icon)) return;
             try
             {
                 IntPtr dc = graphics.GetHdc();
                 try
                 {
-                    DrawIconEx(dc, cursor.Location.X - bounds.Left - icon.HotspotX,
-                        cursor.Location.Y - bounds.Top - icon.HotspotY, cursor.Cursor, 0, 0, 0, IntPtr.Zero, 3);
+                    DrawIconEx(dc, cursor.Location.X - captureBounds.Left - icon.HotspotX,
+                        cursor.Location.Y - captureBounds.Top - icon.HotspotY, cursor.Cursor, 0, 0, 0, IntPtr.Zero, 3);
                 }
                 finally { graphics.ReleaseHdc(dc); }
             }
@@ -583,13 +856,18 @@ internal sealed class ScreenSwap : Form
         internal void SendFrames()
         {
             NetworkStream stream = socket.GetStream();
-            double scale = Math.Min(1, Math.Min(1920.0 / bounds.Width, 1080.0 / bounds.Height));
-            int width = Math.Max(1, (int)(bounds.Width * scale));
-            int height = Math.Max(1, (int)(bounds.Height * scale));
-            var encoder = ImageCodecInfo.GetImageEncoders().First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
-            using (var capture = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
-            using (var scaled = new Bitmap(width, height, PixelFormat.Format24bppRgb))
-            using (var desktop = DesktopCapture.TryCreate(bounds))
+            double scale = Math.Min(1, Math.Min(1920.0 / captureBounds.Width, 1080.0 / captureBounds.Height));
+            int width = Math.Max(1, (int)(captureBounds.Width * scale));
+            int height = Math.Max(1, (int)(captureBounds.Height * scale));
+            // 4:2:0 chroma requires even dimensions on both axes.
+            if (codec != 0) { width = Math.Max(2, width & ~1); height = Math.Max(2, height & ~1); }
+            var format = codec == 0 ? PixelFormat.Format24bppRgb : PixelFormat.Format32bppRgb;
+            byte[] packet = codec == 0 ? null : new byte[MaxFrameBytes];
+            var encoder = ImageCodecInfo.GetImageEncoders().First(formatInfo => formatInfo.FormatID == ImageFormat.Jpeg.Guid);
+            using (var video = codec == 0 ? null : new VideoEncoder(ffmpeg, codec))
+            using (var capture = new Bitmap(captureBounds.Width, captureBounds.Height, format))
+            using (var scaled = new Bitmap(width, height, format))
+            using (var desktop = DesktopCapture.TryCreate(captureBounds))
             using (var destination = Graphics.FromImage(scaled))
             using (var coding = new EncoderParameters(1))
             using (var timer = new FrameTimer())
@@ -618,28 +896,45 @@ internal sealed class ScreenSwap : Form
                         }
                         catch (COMException) { desktop.Dispose(); accelerated = false; }
                     }
-                    bool cursor = integrated ? drawProjectedCursor : showCursor;
+                    bool cursor = CanDrawCursor();
                     if (!accelerated || cursor)
                     {
                         using (var source = Graphics.FromImage(capture))
                         {
                             if (!accelerated)
-                                source.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, capture.Size, CopyPixelOperation.SourceCopy);
+                                source.CopyFromScreen(captureBounds.Left, captureBounds.Top, 0, 0, capture.Size, CopyPixelOperation.SourceCopy);
                             if (cursor) DrawCursor(source);
                         }
                     }
-                    jpeg.SetLength(0);
-                    if (capture.Size == scaled.Size) capture.Save(jpeg, encoder, coding);
-                    else {
+                    var image = capture;
+                    if (capture.Size != scaled.Size)
+                    {
                         destination.DrawImage(capture, 0, 0, width, height);
-                        scaled.Save(jpeg, encoder, coding);
+                        image = scaled;
                     }
-                    int length = (int)jpeg.Length;
+                    long began = Stopwatch.GetTimestamp();
+                    int length;
+                    if (video == null)
+                    {
+                        jpeg.SetLength(0);
+                        image.Save(jpeg, encoder, coding);
+                        length = (int)jpeg.Length;
+                        packet = jpeg.GetBuffer();
+                        encoderName = "gdi+";
+                    }
+                    else
+                    {
+                        length = video.Encode(image, packet);
+                        encoderName = video.Backend;
+                    }
+                    long elapsed = Stopwatch.GetTimestamp() - began;
                     if (length <= MaxFrameBytes)
                     {
                         byte[] header = BitConverter.GetBytes(IPAddress.HostToNetworkOrder(length));
                         stream.Write(header, 0, header.Length);
-                        stream.Write(jpeg.GetBuffer(), 0, length);
+                        stream.Write(packet, 0, length);
+                        stats.Sent(length, elapsed);
+                        firstSent = true;
                     }
                     timer.Delay(nextFrame - clock.Elapsed.Ticks);
                 }
@@ -660,8 +955,12 @@ internal sealed class ScreenSwap : Form
                     frame.Bytes = new byte[Math.Min(MaxFrameBytes, length + 65536)];
                 frame.Length = length;
                 if (!ReadComplete(stream, frame.Bytes, length)) return;
+                stats.Received(length);
                 lock (frames)
                 {
+                    // Bounded backpressure. An inter frame depends on every
+                    // reference since the last IDR and must reach the decoder.
+                    while (codec != 0 && !closed && pending != null) Monitor.Wait(frames);
                     if (closed) return;
                     if (pending != null) recycled.Push(pending);
                     pending = frame;
@@ -672,6 +971,7 @@ internal sealed class ScreenSwap : Form
 
         internal void DecodeFrames()
         {
+            using (var decoder = codec == 0 ? null : VideoPipe.Decoder(ffmpeg, codec))
             while (!closed)
             {
                 Frame frame;
@@ -681,14 +981,21 @@ internal sealed class ScreenSwap : Form
                     if (closed) return;
                     frame = pending;
                     pending = null;
+                    if (codec != 0) Monitor.Pulse(frames);
                 }
                 try
                 {
-                    // GDI+ requires the stream to stay alive for the image's lifetime.
-                    frame.Stream = new MemoryStream(frame.Bytes, 0, frame.Length, false);
-                    frame.Image = Image.FromStream(frame.Stream, false, true);
-                    if (frame.Image.Width > 1920 || frame.Image.Height > 1080)
-                        throw new IOException("Mac sent an oversized display frame.");
+                    long began = Stopwatch.GetTimestamp();
+                    if (decoder != null) frame.Image = decoder.Decode(frame.Bytes, frame.Length);
+                    else
+                    {
+                        // GDI+ requires the stream to stay alive for the image's lifetime.
+                        frame.Stream = new MemoryStream(frame.Bytes, 0, frame.Length, false);
+                        frame.Image = Image.FromStream(frame.Stream, false, true);
+                        if (frame.Image.Width > 1920 || frame.Image.Height > 1080)
+                            throw new IOException("Mac sent an oversized display frame.");
+                    }
+                    stats.Decoded(Stopwatch.GetTimestamp() - began);
                 }
                 catch { Recycle(frame); throw; }
                 bool notify;
@@ -708,7 +1015,11 @@ internal sealed class ScreenSwap : Form
             Frame next;
             lock (frames) { next = latest; latest = null; }
             if (next == null) return;
+            UpdateHover();
             picture.Image = next.Image;
+            if (!Viewer.Visible) Viewer.Show();
+            MarkReady();
+            stats.Presented();
             Recycle(displayed);
             displayed = next;
         }
@@ -741,7 +1052,14 @@ internal sealed class ScreenSwap : Form
             closed = true;
             socket.Close();
             refresh.Dispose();
+            if (ready)
+            {
+                try { File.Delete(ReadyPath); }
+                catch (IOException) {}
+                catch (UnauthorizedAccessException) {}
+            }
             if (switcher != null) switcher.Dispose();
+            if (videoCursor != null) videoCursor.Dispose();
             if (magnificationReady)
             {
                 if (cursorHidden) MagShowSystemCursor(true);

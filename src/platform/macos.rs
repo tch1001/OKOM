@@ -4,12 +4,18 @@ use crate::{
     input::{Button, Event, Physical, Rect, VOLUME_DOWN, VOLUME_MUTE, VOLUME_UP},
 };
 use anyhow::{Result, bail};
-use std::{ffi::c_void, ptr::null_mut, sync::Mutex};
+use std::{
+    ffi::c_void,
+    ptr::null_mut,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 type Object = *mut c_void;
 type TapCallback = unsafe extern "C" fn(Object, u32, Object, Object) -> Object;
 
 unsafe extern "C" {
+    fn okom_double_click_interval() -> f64;
     fn okom_is_menu_bar_bundle() -> bool;
     fn okom_run_menu_bar(start_at_login: bool);
     fn okom_run_layout(state: *const std::ffi::c_char);
@@ -49,8 +55,15 @@ struct Bounds {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGGetActiveDisplayList(max: u32, list: *mut u32, count: *mut u32) -> i32;
-    fn CGDisplayIsInMirrorSet(display: u32) -> u32;
+    fn CGGetOnlineDisplayList(max: u32, list: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayMirrorsDisplay(display: u32) -> u32;
+    fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+    fn CGDisplayVendorNumber(display: u32) -> u32;
+    fn CGDisplayModelNumber(display: u32) -> u32;
+    fn CGDisplaySerialNumber(display: u32) -> u32;
     fn CGDisplayBounds(display: u32) -> Bounds;
+    #[cfg(not(test))]
     fn CGWarpMouseCursorPosition(point: Point) -> i32;
     fn CGPreflightListenEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
@@ -84,6 +97,11 @@ unsafe extern "C" {
     fn CGEventPost(location: u32, event: Object);
 }
 
+#[link(name = "ColorSync", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> Object;
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFRunLoopCommonModes: Object;
@@ -97,6 +115,13 @@ unsafe extern "C" {
     fn CFRunLoopAddSource(run_loop: Object, source: Object, mode: Object);
     fn CFRunLoopRun();
     fn CFRelease(object: Object);
+    fn CFUUIDCreateString(allocator: Object, uuid: Object) -> Object;
+    fn CFStringGetCString(
+        value: Object,
+        bytes: *mut std::ffi::c_char,
+        length: isize,
+        encoding: u32,
+    ) -> bool;
 }
 
 #[link(name = "IOKit", kind = "framework")]
@@ -217,11 +242,16 @@ pub fn bounds() -> Result<Rect> {
 }
 
 pub fn cursor_position() -> Option<(i32, i32)> {
-    let point = cursor();
-    Some((point.x as i32, point.y as i32))
+    current_cursor().map(|point| (point.x.floor() as i32, point.y.floor() as i32))
 }
 
 pub fn displays() -> Vec<crate::shared::Display> {
+    displays_for_layout(None)
+}
+
+pub fn displays_for_layout(
+    saved: Option<&std::collections::BTreeMap<String, Rect>>,
+) -> Vec<crate::shared::Display> {
     let mut displays = [0; 32];
     let mut count = 0;
     if unsafe { CGGetActiveDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut count) }
@@ -229,24 +259,105 @@ pub fn displays() -> Vec<crate::shared::Display> {
     {
         return Vec::new();
     }
+    // Hardware mirror followers are online but inactive. Keep the source
+    // exactly once, even when every attached panel is in a mirror set.
+    let mut online = [0; 32];
+    let mut online_count = 0;
+    if unsafe {
+        CGGetOnlineDisplayList(online.len() as u32, online.as_mut_ptr(), &mut online_count)
+    } != 0
+    {
+        online_count = 0;
+    }
     displays
         .into_iter()
         .take(count as usize)
-        .filter(|&id| unsafe { CGDisplayIsInMirrorSet(id) } == 0)
+        .filter(|&id| unsafe { CGDisplayMirrorsDisplay(id) == 0 && CGDisplayIsAsleep(id) == 0 })
         .enumerate()
         .map(|(index, id)| {
             let bounds = unsafe { CGDisplayBounds(id) };
+            let virtual_mac = unsafe {
+                CGDisplayVendorNumber(id) == 0x4f4b
+                    && CGDisplayModelNumber(id) == 0x4f4d
+                    && CGDisplaySerialNumber(id) == 1
+            };
+            let mut uuid = display_uuid(id).unwrap_or_else(|| id.to_string());
+            let followers: Vec<_> = online
+                .iter()
+                .copied()
+                .take(online_count as usize)
+                .filter(|&other| other != id && unsafe { CGDisplayMirrorsDisplay(other) == id })
+                .filter_map(display_uuid)
+                .collect();
+            // The OS may choose a newly plugged-in panel as the source of a
+            // mirror group. Retain a familiar panel's saved physical position
+            // while always targeting the active CGDirectDisplayID for input.
+            if let Some(positions) = saved
+                && !positions.contains_key(&uuid)
+                && let Some(known) = followers
+                    .iter()
+                    .filter(|s| positions.contains_key(*s))
+                    .min()
+            {
+                uuid.clone_from(known);
+            }
+            let title = if virtual_mac {
+                "OKOM virtual desktop".to_owned()
+            } else if !followers.is_empty() {
+                format!("Mirrored displays ({})", followers.len() + 1)
+            } else if unsafe { CGDisplayIsBuiltin(id) } != 0 {
+                "Built-in display".to_owned()
+            } else {
+                format!("External display {}", index + 1)
+            };
             crate::shared::Display {
-                id: id.to_string(),
-                label: format!(
-                    "Display {} · {} × {}",
-                    index + 1,
-                    bounds.size.width,
-                    bounds.size.height
-                ),
+                id: if virtual_mac {
+                    crate::swap::VIRTUAL.into()
+                } else {
+                    uuid
+                },
+                native_id: Some(id.to_string()),
+                label: format!("{title} · {} × {}", bounds.size.width, bounds.size.height),
+                bounds: Some(Rect {
+                    x: bounds.origin.x as i32,
+                    y: bounds.origin.y as i32,
+                    width: bounds.size.width as i32,
+                    height: bounds.size.height as i32,
+                }),
             }
         })
         .collect()
+}
+
+fn display_uuid(id: u32) -> Option<String> {
+    unsafe {
+        let uuid = CGDisplayCreateUUIDFromDisplayID(id);
+        if uuid.is_null() {
+            return None;
+        }
+        let text = CFUUIDCreateString(null_mut(), uuid);
+        CFRelease(uuid);
+        if text.is_null() {
+            return None;
+        }
+        let mut bytes = [0u8; 40];
+        let success = CFStringGetCString(
+            text,
+            bytes.as_mut_ptr().cast(),
+            bytes.len() as isize,
+            0x08000100,
+        );
+        CFRelease(text);
+        success
+            .then(|| {
+                std::ffi::CStr::from_bytes_until_nul(&bytes)
+                    .ok()?
+                    .to_str()
+                    .ok()
+                    .map(str::to_owned)
+            })
+            .flatten()
+    }
 }
 
 pub fn run_capture(controller: Controller) -> Result<()> {
@@ -409,17 +520,90 @@ unsafe extern "C" fn capture(_proxy: Object, kind: u32, event: Object, state: Ob
     }
 }
 
+// Quartz does not infer a multi-click sequence for posted mouse events.
+// Keep the press count for the matching drag and release, even if the
+// pointer has moved too far to continue the sequence on the next press.
+const CLICK_STATE: u32 = 1; // kCGMouseEventClickState
+struct Click {
+    button: u32,
+    origin: Point,
+    at: Instant,
+    count: i64,
+}
+
+#[derive(Default)]
+struct Clicks {
+    last: Option<Click>,
+    pressed: [i64; 5],
+}
+
+impl Clicks {
+    fn moved(&mut self, point: Point) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|p| (p.origin.x - point.x).abs() > 4. || (p.origin.y - point.y).abs() > 4.)
+        {
+            self.last = None;
+        }
+    }
+
+    fn press(&mut self, button: u32, point: Point, at: Instant, interval: Duration) {
+        self.moved(point);
+        let count = self
+            .last
+            .as_ref()
+            .filter(|p| {
+                p.button == button
+                    && at.duration_since(p.at) <= interval
+                    && self.pressed.iter().all(|&n| n == 0)
+            })
+            .map_or(1, |p| p.count.saturating_add(1));
+        self.pressed[button as usize] = count;
+        self.last = Some(Click {
+            button,
+            origin: point,
+            at,
+            count,
+        });
+    }
+
+    fn mouse_event(&mut self, kind: u32, point: Point, button: u32) -> Object {
+        let up = matches!(kind, 2 | 4 | 26);
+        let count = self.pressed[button as usize];
+        if up {
+            self.pressed[button as usize] = 0;
+        }
+        unsafe {
+            let event = CGEventCreateMouseEvent(null_mut(), kind, point, button);
+            if !event.is_null() && kind != 5 {
+                CGEventSetIntegerValueField(event, CLICK_STATE, count.max(1));
+            }
+            event
+        }
+    }
+}
+
 #[derive(Default)]
 struct Output {
+    clicks: Clicks,
     modifiers: u64,
     buttons: u8,
     desktop: Option<Rect>,
+    full_desktop: bool,
+    desktop_at: Option<std::time::Instant>,
     position: Option<Point>,
 }
 static OUTPUT: Mutex<Output> = Mutex::new(Output {
+    clicks: Clicks {
+        last: None,
+        pressed: [0; 5],
+    },
     modifiers: 0,
     buttons: 0,
     desktop: None,
+    full_desktop: false,
+    desktop_at: None,
     position: None,
 });
 
@@ -433,18 +617,23 @@ fn button_number(button: Button) -> u32 {
     }
 }
 
-fn cursor() -> Point {
+fn current_cursor() -> Option<Point> {
     unsafe {
         let event = CGEventCreate(null_mut());
         if event.is_null() {
-            return Point { x: 0., y: 0. };
+            return None;
         }
         let point = CGEventGetLocation(event);
         CFRelease(event);
-        point
+        Some(point)
     }
 }
 
+fn cursor() -> Point {
+    current_cursor().unwrap_or(Point { x: 0., y: 0. })
+}
+
+#[cfg(not(test))]
 pub fn warp((x, y): (i32, i32)) {
     unsafe {
         CGWarpMouseCursorPosition(Point {
@@ -455,6 +644,29 @@ pub fn warp((x, y): (i32, i32)) {
 }
 
 pub fn inject(event: Event) {
+    if let Event::Capture {
+        start,
+        end,
+        clipboard,
+    } = event
+    {
+        // Sink has verified the current input owner. Bind the request to
+        // this viewer session, never to the desktop after a swap ends.
+        if let Ok(state) = crate::config::state_dir()
+            && let Some(session) = crate::swap::capture_session(&state)
+        {
+            let path = state.join("screen-swap-region.json");
+            let temp = path.with_extension("tmp");
+            let request = serde_json::json!({ "session": session,
+                "start": start, "end": end, "clipboard": clipboard });
+            if let Err(error) = std::fs::write(&temp, request.to_string())
+                .and_then(|_| std::fs::rename(&temp, &path))
+            {
+                eprintln!("Could not request region capture: {error}");
+            }
+        }
+        return;
+    }
     if let Event::Key { code, down } = event
         && let Some(&(_, native)) = VOLUME_KEYS.iter().find(|&&(usage, _)| usage == code)
     {
@@ -472,12 +684,25 @@ pub fn inject(event: Event) {
     unsafe {
         let source = null_mut();
         let event = match event {
-            Event::Enter(pos) | Event::Move(pos) => {
-                if output.desktop.is_none() || matches!(event, Event::Enter(_)) {
-                    output.desktop = crate::config::state_dir()
-                        .ok()
-                        .and_then(|state| crate::swap::target_display(&state))
-                        .or_else(|| bounds().ok());
+            Event::Enter { position: pos, .. } | Event::Move(pos) => {
+                if let Event::Enter { desktop, .. } = event {
+                    output.clicks.last = None;
+                    output.full_desktop = desktop;
+                    output.desktop_at = None;
+                }
+                if output
+                    .desktop_at
+                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(500))
+                {
+                    output.desktop = if output.full_desktop {
+                        bounds().ok()
+                    } else {
+                        crate::config::state_dir()
+                            .ok()
+                            .and_then(|state| crate::swap::target_display(&state))
+                            .or_else(|| bounds().ok())
+                    };
+                    output.desktop_at = Some(std::time::Instant::now());
                 }
                 let Some(rect) = output.desktop else {
                     return;
@@ -497,11 +722,15 @@ pub fn inject(event: Event) {
                     2..=4 => (27, indexed),
                     _ => (5, 0),
                 };
-                CGEventCreateMouseEvent(source, kind, point, button)
+                output.clicks.moved(point);
+                output.clicks.mouse_event(kind, point, button)
             }
             Event::Button { button, down } => {
                 let index = button_number(button);
+                let point = output.position.unwrap_or_else(cursor);
                 if down {
+                    let interval = Duration::from_secs_f64(okom_double_click_interval());
+                    output.clicks.press(index, point, Instant::now(), interval);
                     output.buttons |= 1 << index;
                 } else {
                     output.buttons &= !(1 << index);
@@ -514,9 +743,12 @@ pub fn inject(event: Event) {
                     (_, true) => 25,
                     (_, false) => 26,
                 };
-                CGEventCreateMouseEvent(source, kind, output.position.unwrap_or_else(cursor), index)
+                output.clicks.mouse_event(kind, point, index)
             }
             Event::Key { code, down } => {
+                if down {
+                    output.clicks.last = None;
+                }
                 let Some(&(_, _, key)) = KEYS
                     .iter()
                     .find(|(id, _, key)| *id == code && *key != u16::MAX)
@@ -538,11 +770,12 @@ pub fn inject(event: Event) {
                 event
             }
             Event::Scroll { x, y } => {
+                output.clicks.last = None;
                 let x = -(i32::from(x) / 3);
                 let y = i32::from(y) / 3;
                 CGEventCreateScrollWheelEvent(source, 0, 2, y, x)
             }
-            Event::Leave | Event::Wake | Event::Heartbeat => return,
+            Event::Leave | Event::Wake | Event::Heartbeat | Event::Capture { .. } => return,
         };
         if !event.is_null() {
             let generic = MODIFIERS
@@ -560,6 +793,42 @@ pub fn inject(event: Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quartz_preserves_click_counts_for_down_drag_and_up() {
+        let mut clicks = Clicks::default();
+        let point = Point { x: 100., y: 101. };
+        let start = Instant::now();
+        let interval = Duration::from_millis(400);
+        let verify = |event: Object, expected| unsafe {
+            assert!(!event.is_null());
+            let count = CGEventGetIntegerValueField(event, CLICK_STATE);
+            CFRelease(event);
+            assert_eq!(count, expected);
+        };
+        for expected in 1..=3 {
+            let at = start + Duration::from_millis(expected as u64 * 100);
+            clicks.press(0, point, at, interval);
+            verify(clicks.mouse_event(1, point, 0), expected);
+            clicks.moved(Point { x: 102., ..point });
+            verify(clicks.mouse_event(6, point, 0), expected);
+            verify(clicks.mouse_event(2, point, 0), expected);
+        }
+        let at = start + Duration::from_secs(1);
+        clicks.press(0, point, at, interval);
+        verify(clicks.mouse_event(2, point, 0), 1);
+        clicks.press(0, point, at, interval);
+        clicks.moved(Point { x: 120., ..point });
+        verify(clicks.mouse_event(6, point, 0), 2);
+        verify(clicks.mouse_event(2, point, 0), 2);
+        clicks.press(0, point, at, interval);
+        verify(clicks.mouse_event(2, point, 0), 1);
+        clicks.press(1, point, at, interval);
+        verify(clicks.mouse_event(4, point, 1), 1);
+        clicks.press(0, point, at, interval);
+        verify(clicks.mouse_event(2, point, 0), 1);
+        assert!(unsafe { okom_double_click_interval() } > 0.);
+    }
 
     #[test]
     fn volume_events_preserve_native_key_and_press_state() {

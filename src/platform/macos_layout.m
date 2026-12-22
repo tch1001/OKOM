@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #include <math.h>
+#include <stdbool.h>
 
 static NSMutableDictionary *ReadLayoutJSON(NSURL *url) {
     NSData *data = [NSData dataWithContentsOfURL:url];
@@ -19,6 +20,8 @@ static NSArray<NSString *> *SortedNames(NSDictionary *values) {
 
 @interface OKOMArrangement : NSView
 @property NSDictionary *displays;
+@property NSDictionary *labels;
+@property NSDictionary *desktops;
 @property NSString *selected;
 @property (copy) void (^selectDisplay)(NSString *);
 @property (copy) void (^moveDisplay)(NSString *, NSPoint);
@@ -59,8 +62,25 @@ static NSArray<NSString *> *SortedNames(NSDictionary *values) {
         [outline stroke];
         NSDictionary *textStyle = @{NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
                                     NSForegroundColorAttributeName: selected ? NSColor.whiteColor : NSColor.labelColor};
-        NSSize size = [name sizeWithAttributes:textStyle];
-        [name drawAtPoint:NSMakePoint(NSMidX(rect) - size.width / 2, NSMidY(rect) - size.height / 2) withAttributes:textStyle];
+        NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+        paragraph.alignment = NSTextAlignmentCenter;
+        paragraph.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSMutableDictionary *attributes = [textStyle mutableCopy];
+        attributes[NSParagraphStyleAttributeName] = paragraph;
+        NSString *label = self.labels[name] ?: name;
+        BOOL showSize = NSHeight(rect) >= 65 && NSWidth(rect) >= 88;
+        BOOL showDesktop = NSHeight(rect) >= 40 && NSWidth(rect) >= 70;
+        CGFloat start = NSMidY(rect) - (showSize ? 25 : showDesktop ? 17 : 8);
+        [label drawInRect:NSMakeRect(NSMinX(rect)+4,start,MAX(1,NSWidth(rect)-8),18) withAttributes:attributes];
+        attributes[NSFontAttributeName] = [NSFont systemFontOfSize:11];
+        if (showSize) {
+            NSString *dimensions = [NSString stringWithFormat:@"%@ × %@", display[@"width"], display[@"height"]];
+            [dimensions drawInRect:NSMakeRect(NSMinX(rect)+4,start+18,NSWidth(rect)-8,16) withAttributes:attributes];
+        }
+        if (showDesktop) {
+            [self.desktops[name] drawInRect:NSMakeRect(NSMinX(rect)+4,start+(showSize?34:18),NSWidth(rect)-8,16)
+                             withAttributes:attributes];
+        }
     }
 }
 - (void)mouseDown:(NSEvent *)event {
@@ -108,6 +128,22 @@ static NSArray<NSString *> *SortedNames(NSDictionary *values) {
 @property NSURL *state;
 @property NSDictionary *snapshot;
 @property NSMutableDictionary *draft;
+@property NSMutableDictionary *tileRects;
+@property NSDictionary *tileCatalog;
+@property NSMutableDictionary<NSString *, NSString *> *sources;
+@property NSDictionary<NSString *, NSString *> *initialSources;
+@property NSPopUpButton *physical;
+@property NSPopUpButton *virtualConfiguration;
+@property NSMutableArray<NSButton *> *configButtons;
+@property NSTextField *physicalInfo;
+@property NSTextField *virtualInfo;
+@property NSTextField *desktopInfo;
+@property NSTextField *keyHeading;
+@property NSButton *reapply;
+@property NSButton *discard;
+@property NSString *lastError;
+@property BOOL changedRemotely;
+@property NSMutableDictionary *draftSources;
 @property NSDictionary *version;
 @property NSString *selected;
 @property NSString *pending;
@@ -122,8 +158,7 @@ static NSArray<NSString *> *SortedNames(NSDictionary *values) {
 @property NSPopUpButton *mappings;
 @property NSPopUpButton *priority;
 @property NSPopUpButton *unlisted;
-@property NSPopUpButton *macDisplay;
-@property NSPopUpButton *windowsDisplay;
+@property NSPopUpButton *desktopSource;
 @property NSButton *swap;
 @property NSButton *save;
 @property NSTextField *status;
@@ -146,12 +181,31 @@ static NSTextField *Heading(NSString *text) {
 }
 
 static NSPopUpButton *Picker(void) {
-    return [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 180, 26) pullsDown:NO];
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 180, 26) pullsDown:NO];
+    picker.autoenablesItems = NO;
+    return picker;
+}
+
+static void FitWidth(NSView *view, CGFloat width) {
+    [view setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [view.widthAnchor constraintEqualToConstant:width].active = YES;
+}
+
+static NSTextField *Caption(CGFloat width) {
+    NSTextField *label = [NSTextField labelWithString:@""];
+    label.font = [NSFont systemFontOfSize:12];
+    label.textColor = NSColor.secondaryLabelColor;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    FitWidth(label, width);
+    return label;
 }
 
 static void Choice(NSPopUpButton *picker, NSString *title, id value) {
-    [picker addItemWithTitle:title];
-    picker.lastItem.representedObject = value;
+    // Two monitors may have identical labels. Their stable IDs stay distinct.
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
+    item.representedObject = value;
+    [picker.menu addItem:item];
+    if (picker.numberOfItems == 1) [picker selectItem:item];
 }
 
 static void SelectChoice(NSPopUpButton *picker, id value) {
@@ -160,13 +214,187 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     }
 }
 
+// The receiver captures physical F keys, including ones from the other
+// computer. The editor only handles the single result for its own request.
+@interface OKOMShortcuts : NSObject
+@property NSURL *state;
+@property NSURL *listener;
+@property NSAlert *alert;
+@property NSPopUpButton *picker;
+@property NSTextField *hint;
+@property NSButton *press;
+@property NSButton *clear;
+@property NSMutableDictionary *bindings;
+@property NSDictionary *names;
+@property NSString *token;
+@property NSDate *deadline;
+@property NSTimer *timer;
+@end
+
+@implementation OKOMShortcuts
+- (void)update {
+    for (NSMenuItem *item in self.picker.itemArray) {
+        NSString *key = item.representedObject;
+        NSNumber *number = self.bindings[key];
+        item.title = [NSString stringWithFormat:@"%@   ·   %@", self.names[key],
+                      number ? [@"F" stringByAppendingString:number.stringValue] : @"Unassigned"];
+    }
+    [self.picker synchronizeTitleAndSelectedItem];
+    self.picker.enabled = self.token == nil;
+    self.clear.enabled = !self.token && self.bindings[self.picker.selectedItem.representedObject] != nil;
+    self.press.title = self.token ? @"Stop listening" : @"Press key";
+    self.alert.buttons.firstObject.enabled = !self.token;
+}
+
+- (void)stopListening {
+    [self.timer invalidate];
+    self.timer = nil;
+    if (self.token && [[NSString stringWithContentsOfURL:self.listener encoding:NSUTF8StringEncoding error:NULL]
+                         isEqual:self.token])
+        [NSFileManager.defaultManager removeItemAtURL:self.listener error:NULL];
+    self.token = nil;
+    [self update];
+}
+
+- (void)choose:(id)sender {
+    self.hint.stringValue = @"";
+    [self update];
+}
+
+- (void)clearKey:(id)sender {
+    [self.bindings removeObjectForKey:self.picker.selectedItem.representedObject];
+    self.hint.stringValue = @"Choose Save shortcuts to sync your changes.";
+    [self update];
+}
+
+- (void)pollKey:(NSTimer *)timer {
+    if (!self.alert.window.keyWindow || self.deadline.timeIntervalSinceNow <= 0) {
+        self.hint.stringValue = @"Recording stopped. Choose Press key to try again.";
+        [self stopListening];
+        return;
+    }
+    NSDictionary *snapshot = ReadLayoutJSON([self.state URLByAppendingPathComponent:@"native-layout.json"]);
+    NSDictionary *result = snapshot[@"shortcut_capture"];
+    if (![result isKindOfClass:NSDictionary.class] || ![result[@"token"] isEqual:self.token]) return;
+    NSNumber *key = result[@"key"];
+    if (![key isKindOfClass:NSNumber.class]) {
+        self.hint.stringValue = @"Press F1–F11 or F13–F20 without modifiers.";
+        return;
+    }
+    NSString *target = self.picker.selectedItem.representedObject;
+    NSString *existing = [self.bindings allKeysForObject:key].firstObject;
+    if (existing && ![target isEqual:existing]) {
+        self.hint.stringValue = [NSString stringWithFormat:@"F%@ belongs to %@. Clear it first.", key, self.names[existing]];
+    } else {
+        self.bindings[target] = key;
+        self.hint.stringValue = @"Choose Save shortcuts to sync your changes.";
+    }
+    self.hint.toolTip = self.hint.stringValue;
+    [self stopListening];
+}
+
+- (void)pressKey:(id)sender {
+    if (self.token) { [self stopListening]; self.hint.stringValue = @"Recording cancelled."; return; }
+    self.token = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    NSError *error = nil;
+    if (![self.token writeToURL:self.listener atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        self.hint.stringValue = error.localizedDescription;
+        self.token = nil;
+        return;
+    }
+    self.hint.stringValue = @"Preparing keyboard…";
+    self.deadline = [NSDate dateWithTimeIntervalSinceNow:12];
+    self.timer = [NSTimer timerWithTimeInterval:0.07 target:self selector:@selector(pollKey:) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSModalPanelRunLoopMode];
+    [self update];
+}
+
+- (NSDictionary *)runWithCatalog:(NSDictionary *)catalog state:(NSURL *)state {
+    self.state = state;
+    self.listener = [state URLByAppendingPathComponent:@"native-shortcut-listen"];
+    self.bindings = [NSMutableDictionary new];
+    self.alert = [NSAlert new];
+    self.alert.messageText = @"Display shortcuts";
+    self.alert.informativeText = @"Select a preset and choose Press key. F13–F20 work on both computers. F12 switches control. Hold Esc to restore the original displays.";
+    [self.alert addButtonWithTitle:@"Save shortcuts"];
+    [self.alert addButtonWithTitle:@"Cancel"];
+    self.picker = Picker();
+    self.picker.accessibilityLabel = @"Virtual configuration and shortcut";
+    self.picker.target = self;
+    self.picker.action = @selector(choose:);
+    FitWidth(self.picker, 410);
+    NSMutableDictionary *names = [NSMutableDictionary new];
+    for (NSDictionary *p in catalog[@"physical"]) {
+        for (NSDictionary *v in catalog[@"virtuals"]) {
+            if (![v[@"physical_id"] isEqual:p[@"id"]]) continue;
+            NSString *key = v[@"id"];
+            names[key] = [NSString stringWithFormat:@"%@ / %@", p[@"name"], v[@"name"]];
+            if (v[@"shortcut"]) self.bindings[key] = v[@"shortcut"];
+            Choice(self.picker, names[key], key);
+        }
+    }
+    self.names = names;
+    SelectChoice(self.picker, catalog[@"active_id"]);
+    self.press = [NSButton buttonWithTitle:@"Press key" target:self action:@selector(pressKey:)];
+    FitWidth(self.press, 130);
+    self.clear = [NSButton buttonWithTitle:@"Clear" target:self action:@selector(clearKey:)];
+    self.hint = Caption(410);
+    NSStackView *stack = Stack(@[self.picker, Stack(@[self.press,self.clear], NO), self.hint], YES);
+    stack.frame = NSMakeRect(0, 0, 410, 96);
+    self.alert.accessoryView = stack;
+    [self update];
+    NSModalResponse result = [self.alert runModal];
+    [self stopListening];
+    return result == NSAlertFirstButtonReturn ? self.bindings : nil;
+}
+@end
+
 @implementation OKOMLayoutWindow
 - (NSButton *)button:(NSString *)title action:(SEL)action {
     return [NSButton buttonWithTitle:title target:self action:action];
 }
 
+- (NSStackView *)configurationSection:(BOOL)physical {
+    NSString *title = physical ? @"Physical layout" : @"Virtual configuration";
+    NSPopUpButton *picker = physical ? self.physical : self.virtualConfiguration;
+    picker.accessibilityLabel = title;
+    picker.target = self;
+    picker.action = @selector(switchConfiguration:);
+    FitWidth(picker, 272);
+    NSMutableArray *controls = [NSMutableArray arrayWithObject:picker];
+    for (NSString *kind in @[@"create", @"rename", @"delete"]) {
+        BOOL create = [kind isEqual:@"create"];
+        BOOL rename = [kind isEqual:@"rename"];
+        NSString *verb = create ? @"New" : rename ? @"Rename" : @"Delete";
+        NSString *description = [NSString stringWithFormat:@"%@ %@", verb, title.lowercaseString];
+        NSButton *button = [self button:[verb stringByAppendingString:@"…"] action:@selector(editConfiguration:)];
+        button.identifier = [kind stringByAppendingString:physical ? @"_physical" : @"_virtual"];
+        button.toolTip = description;
+        button.accessibilityLabel = description;
+        if (!create) {
+            button.image = [NSImage imageWithSystemSymbolName:rename ? @"pencil" : @"trash"
+                                   accessibilityDescription:description];
+            button.imagePosition = NSImageOnly;
+            FitWidth(button, 30);
+        }
+        [controls addObject:button];
+        [self.configButtons addObject:button];
+    }
+    NSStackView *row = Stack(controls, NO);
+    row.spacing = 5;
+    NSView *top = Heading(title);
+    if (!physical) {
+        NSButton *shortcuts = [self button:@"Display shortcuts…" action:@selector(editShortcuts:)];
+        [self.configButtons addObject:shortcuts];
+        top = Stack(@[top, shortcuts], NO);
+    }
+    NSStackView *section = Stack(@[top, row, physical ? self.physicalInfo : self.virtualInfo], YES);
+    section.spacing = 5;
+    return section;
+}
+
 - (instancetype)initWithState:(NSURL *)state {
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 900, 667)
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 960, 680)
          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
            backing:NSBackingStoreBuffered defer:NO];
     if (!(self = [super initWithWindow:window])) return nil;
@@ -174,57 +402,88 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     window.title = @"One Keyboard One Mouse · Layout";
     window.delegate = self;
     [window center];
+    _physical = Picker(); _virtualConfiguration = Picker();
+    _physicalInfo = Caption(440); _virtualInfo = Caption(440);
+    _configButtons = [NSMutableArray new];
+    NSStackView *header = Stack(@[[self configurationSection:YES], [self configurationSection:NO]], NO);
+    header.spacing = 32;
     _canvas = [[OKOMArrangement alloc] initWithFrame:NSZeroRect];
-    [_canvas.widthAnchor constraintEqualToConstant:548].active = YES;
-    [_canvas.heightAnchor constraintEqualToConstant:322].active = YES;
+    FitWidth(_canvas, 516);
+    [_canvas.heightAnchor constraintEqualToConstant:328].active = YES;
     __weak OKOMLayoutWindow *editor = self;
     _canvas.selectDisplay = ^(NSString *name) { editor.selected = name; [editor updateSelection]; };
     _canvas.moveDisplay = ^(NSString *name, NSPoint point) {
-        NSMutableDictionary *rect = editor.draft[@"displays"][name];
+        if (editor.pending) return;
+        NSMutableDictionary *rect = [editor editableTile:name];
         rect[@"x"] = @((NSInteger)point.x); rect[@"y"] = @((NSInteger)point.y);
         [editor updateCoordinates];
         [editor changed];
     };
     _selection = Picker();
     _selection.target = self; _selection.action = @selector(selectDisplay:);
+    _selection.accessibilityLabel = @"Physical monitor";
+    FitWidth(_selection, 374);
     NSMutableArray *coordinates = [NSMutableArray new], *fields = [NSMutableArray new];
     for (NSString *name in @[@"X", @"Y", @"Width", @"Height"]) {
         NSTextField *field = [NSTextField textFieldWithString:@""];
         field.delegate = self;
         field.accessibilityLabel = name;
-        [field.widthAnchor constraintEqualToConstant:76].active = YES;
+        FitWidth(field, 122);
         [coordinates addObject:field];
         [fields addObject:Stack(@[[NSTextField labelWithString:name], field], YES)];
     }
     _coordinates = coordinates;
     _source = Picker(); _target = Picker(); _mappings = Picker();
+    FitWidth(_source, 125); FitWidth(_target, 125); FitWidth(_mappings, 266);
+    _source.accessibilityLabel = @"From key";
+    _target.accessibilityLabel = @"To key";
     _mappings.target = self; _mappings.action = @selector(pickMapping:);
     [self fillKeys:_source]; [self fillKeys:_target];
-    NSStackView *left = Stack(@[Heading(@"Display arrangement"), _canvas, _selection,
-        Stack(fields, NO), Heading(@"Key mappings"),
-        Stack(@[_source, [NSTextField labelWithString:@"→"], _target, [self button:@"Set mapping" action:@selector(setMapping:)]], NO),
-        Stack(@[_mappings, [self button:@"Remove mapping" action:@selector(removeMapping:)]], NO)], YES);
     _priority = Picker(); _unlisted = Picker();
-    _windowsDisplay = Picker(); _macDisplay = Picker();
-    _swap = [self button:@"Swap displays" action:@selector(toggleSwap:)];
-    NSStackView *right = Stack(@[Heading(@"Display swap"), [NSTextField labelWithString:@"Windows display"], _windowsDisplay,
-        [NSTextField labelWithString:@"Mac display"], _macDisplay, _swap, Heading(@"Controller priority"), _priority,
-        Stack(@[[self button:@"Move up" action:@selector(moveUp:)], [self button:@"Move down" action:@selector(moveDown:)]], NO),
-        Heading(@"Add paired device"), _unlisted, [self button:@"Add to layout" action:@selector(addDevice:)]], YES);
+    FitWidth(_priority, 276); FitWidth(_unlisted, 238);
+    _priority.accessibilityLabel = @"Controller priority";
+    _unlisted.accessibilityLabel = @"Paired device";
+    NSStackView *left = Stack(@[Heading(@"Drag monitors to match your desk"), _canvas,
+        Stack(fields, NO), Heading(@"Controller priority"), Stack(@[_priority,
+            [self button:@"Move up" action:@selector(moveUp:)],
+            [self button:@"Move down" action:@selector(moveDown:)]], NO)], YES);
+    _desktopSource = Picker();
+    _desktopSource.target = self;
+    _desktopSource.action = @selector(assignDesktop:);
+    _desktopSource.accessibilityLabel = @"Desktop shown here";
+    FitWidth(_desktopSource, 374);
+    _desktopInfo = Caption(374);
+    _swap = [self button:@"Restore original displays" action:@selector(restoreDisplays:)];
+    _reapply = [self button:@"Reapply" action:@selector(reapplyConfiguration:)];
+    _reapply.toolTip = @"Reapply the saved desktop assignments for this configuration.";
+    _keyHeading = Heading(@"Key mappings");
+    FitWidth(_keyHeading, 374);
+    NSStackView *right = Stack(@[Heading(@"Physical monitor"), _selection, Heading(@"Desktop shown here"),
+        _desktopSource, _desktopInfo, Stack(@[_swap, _reapply], NO),
+        [NSTextField labelWithString:@"Hold Esc to restore the original displays."], _keyHeading,
+        Stack(@[_source, [NSTextField labelWithString:@"→"], _target, [self button:@"Set" action:@selector(setMapping:)]], NO),
+        Stack(@[_mappings, [self button:@"Remove" action:@selector(removeMapping:)]], NO),
+        Heading(@"Add paired device"), Stack(@[_unlisted, [self button:@"Add to layout" action:@selector(addDevice:)]], NO)], YES);
+    right.spacing = 12;
     NSStackView *body = Stack(@[left, right], NO);
     body.alignment = NSLayoutAttributeTop;
     body.spacing = 22;
     _status = [NSTextField wrappingLabelWithString:@""];
-    [_status.widthAnchor constraintEqualToConstant:690].active = YES;
-    _save = [self button:@"Save layout" action:@selector(saveLayout:)];
+    FitWidth(_status, 644);
+    _status.maximumNumberOfLines = 2;
+    _discard = [self button:@"Discard edits" action:@selector(discardEdits:)];
+    _save = [self button:@"Save and apply" action:@selector(saveLayout:)];
     _save.keyEquivalent = @"s";
     _save.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-    NSStackView *content = Stack(@[body, Stack(@[_status, _save], NO)], YES);
-    content.spacing = 22;
+    NSStackView *content = Stack(@[header, body, Stack(@[_status, _discard, _save], NO)], YES);
+    content.spacing = 16;
     content.edgeInsets = NSEdgeInsetsMake(22, 22, 22, 22);
     window.contentView = content;
     [self poll];
-    self.refresh = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) { [editor poll]; }];
+    self.refresh = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [editor poll];
+    }];
     return self;
 }
 
@@ -248,58 +507,209 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     return [NSString stringWithFormat:@"HID %@", key];
 }
 
+- (NSDictionary *)activeConfiguration {
+    NSDictionary *catalog = self.snapshot[@"configurations"];
+    for (NSDictionary *configuration in catalog[@"virtuals"])
+        if ([configuration[@"id"] isEqual:catalog[@"active_id"]]) return configuration;
+    return nil;
+}
+
+- (NSArray *)configurationsUsing:(NSString *)physicalID {
+    NSMutableArray *matches = [NSMutableArray new];
+    for (NSDictionary *config in self.snapshot[@"configurations"][@"virtuals"])
+        if ([config[@"physical_id"] isEqual:physicalID]) [matches addObject:config];
+    return matches;
+}
+
+- (void)refreshConfigurations {
+    NSDictionary *active = self.activeConfiguration;
+    [self.physical removeAllItems];
+    [self.virtualConfiguration removeAllItems];
+    if (!active) {
+        self.physicalInfo.stringValue = @"Update the receiver to manage configurations.";
+        self.virtualInfo.stringValue = @"";
+        return;
+    }
+    for (NSDictionary *physical in self.snapshot[@"configurations"][@"physical"])
+        Choice(self.physical, physical[@"name"], physical[@"id"]);
+    SelectChoice(self.physical, active[@"physical_id"]);
+    self.physical.toolTip = self.physical.titleOfSelectedItem;
+    NSArray *options = [self configurationsUsing:active[@"physical_id"]];
+    for (NSDictionary *config in options)
+        Choice(self.virtualConfiguration, config[@"name"], config[@"id"]);
+    SelectChoice(self.virtualConfiguration, active[@"id"]);
+    self.virtualConfiguration.toolTip = self.virtualConfiguration.titleOfSelectedItem;
+    NSUInteger offline = [self.snapshot[@"offline_count"] unsignedIntegerValue];
+    NSString *counts = [NSString stringWithFormat:@"%lu online", (unsigned long)[self.snapshot[@"tiles"] count]];
+    if (offline) counts = [counts stringByAppendingFormat:@" · %lu offline", (unsigned long)offline];
+    self.physicalInfo.stringValue = [counts stringByAppendingFormat:@" · %lu linked configuration%@",
+        (unsigned long)options.count, options.count == 1 ? @"" : @"s"];
+    [self updateVirtualInfo];
+}
+
+// Keep a local draft intact across menu actions, reconnects and remote saves.
+// Selecting a different version is explicit via Discard edits on conflict.
+- (void)refreshButtons {
+    BOOL ready = self.activeConfiguration && !self.pending && !self.dirty;
+    self.physical.enabled = ready && self.physical.numberOfItems > 1;
+    self.virtualConfiguration.enabled = ready && self.virtualConfiguration.numberOfItems > 1;
+    for (NSButton *button in self.configButtons) {
+        BOOL lastPhysical = [button.identifier isEqual:@"delete_physical"] && self.physical.numberOfItems <= 1;
+        BOOL lastVirtual = [button.identifier isEqual:@"delete_virtual"] && self.virtualConfiguration.numberOfItems <= 1;
+        button.enabled = ready && !lastPhysical && !lastVirtual;
+    }
+    self.reapply.enabled = ready;
+    self.swap.enabled = ready && [self swapEnabled];
+    self.desktopSource.enabled = self.desktopSource.numberOfItems > 1 && !self.pending;
+    for (NSTextField *field in self.coordinates) field.enabled = self.selected && !self.pending;
+    self.discard.enabled = self.dirty && !self.pending;
+    self.save.enabled = self.dirty && !self.pending && !self.changedRemotely;
+}
+
+- (void)loadSnapshot:(NSDictionary *)snapshot {
+    self.snapshot = snapshot;
+    self.version = snapshot[@"profile"][@"version"];
+    self.draft = [snapshot[@"profile"][@"layout"] mutableCopy];
+    self.draft[@"displays"] = [self.draft[@"displays"] mutableCopy];
+    self.initialSources = snapshot[@"active_sources"] ?: @{};
+    self.draftSources = [NSMutableDictionary new];
+    self.sources = [self.initialSources mutableCopy];
+    self.changedRemotely = NO;
+    self.dirty = NO;
+    [self refreshConfigurations];
+    [self reloadControls];
+    [self refreshButtons];
+}
+
 - (void)poll {
     NSDictionary *current = ReadLayoutJSON([self.state URLByAppendingPathComponent:@"native-layout.json"]);
-    if (!current) { self.status.stringValue = @"Start OKOM to edit the shared layout."; self.save.enabled = NO; return; }
-    BOOL catalogChanged = ![current[@"devices"] isEqual:self.snapshot[@"devices"]];
-    self.snapshot = current;
+    if (!current) {
+        // A missing snapshot must not leave a pending editor impossible to close.
+        if (self.pending && [self.deadline timeIntervalSinceNow] <= 0) self.pending = nil;
+        self.status.stringValue = @"Start OKOM to edit the shared layout.";
+        self.save.enabled = self.discard.enabled = self.desktopSource.enabled = NO;
+        self.physical.enabled = self.virtualConfiguration.enabled = NO;
+        self.reapply.enabled = self.swap.enabled = NO;
+        for (NSButton *button in self.configButtons) button.enabled = NO;
+        return;
+    }
+    BOOL accepted = NO;
     if (self.pending) {
         NSDictionary *reply = ReadLayoutJSON([self.state URLByAppendingPathComponent:@"native-layout-result.json"]);
         BOOL matches = [reply[@"id"] isEqual:self.pending];
         if (!matches && [self.deadline timeIntervalSinceNow] > 0) return;
         self.pending = nil;
         if (!matches || [reply[@"error"] isKindOfClass:NSString.class]) {
-            self.status.stringValue = (matches && [reply[@"error"] isKindOfClass:NSString.class]) ? reply[@"error"] : @"OKOM did not respond.";
-            self.save.enabled = self.dirty;
-            return;
+            self.lastError = matches ? reply[@"error"] : @"OKOM did not respond. Check that the receiver is running.";
+        } else {
+            // The receiver publishes the new profile before acknowledging the edit.
+            current = ReadLayoutJSON([self.state URLByAppendingPathComponent:@"native-layout.json"]) ?: current;
+            accepted = YES;
         }
-        self.dirty = NO;
     }
-    if (!self.dirty && ![self.version isEqual:current[@"profile"][@"version"]]) {
-        self.version = current[@"profile"][@"version"];
-        self.draft = current[@"profile"][@"layout"];
+    BOOL versionChanged = ![current[@"profile"][@"version"] isEqual:self.version];
+    BOOL catalogChanged = NO;
+    for (NSString *key in @[@"devices", @"tiles", @"source_options", @"active_sources", @"offline_count"]) {
+        if (![(current[key] ?: @{}) isEqual:(self.snapshot[key] ?: @{})]) { catalogChanged = YES; break; }
+    }
+    if (!accepted && self.canvas.dragging) return;
+    if (accepted || (!self.dirty && (versionChanged || catalogChanged))) {
+        if (accepted || versionChanged) self.lastError = nil;
+        [self loadSnapshot:current];
+    } else if (self.dirty && versionChanged) {
+        self.changedRemotely = YES;
+    } else if (self.dirty && catalogChanged) {
+        // Keep the editable geometry, priority and key mappings in the draft.
+        // Only refresh endpoints and choices for this same saved revision.
+        for (NSTextField *field in self.coordinates) if (field.currentEditor) return;
+        for (NSString *key in self.sources) {
+            if (![self.sources[key] isEqual:self.initialSources[key]]) self.draftSources[key] = self.sources[key];
+            else if (self.draftSources[key] && self.snapshot[@"source_options"][key][self.draftSources[key]])
+                [self.draftSources removeObjectForKey:key];
+        }
+        self.snapshot = current;
+        self.initialSources = current[@"active_sources"] ?: @{};
+        self.sources = [self.initialSources mutableCopy];
+        for (NSString *key in self.draftSources)
+            if (current[@"source_options"][key][self.draftSources[key]]) self.sources[key] = self.draftSources[key];
+        [self refreshConfigurations];
         [self reloadControls];
-    } else if (catalogChanged) {
-        [self updateDevices];
     }
-    if (!self.dirty) {
+    if (self.changedRemotely)
+        self.status.stringValue = @"The layout changed elsewhere. Your edits are still here. Discard edits to reload.";
+    else if (self.lastError)
+        self.status.stringValue = self.lastError;
+    else if (!self.dirty) {
         NSString *leader = [current[@"leader"] isKindOfClass:NSString.class] ? current[@"leader"] : @"Unavailable";
         self.status.stringValue = [NSString stringWithFormat:@"Main device · %@%@", leader,
-            [current[@"swap_active"] boolValue] ? @"     •     Swap running" : [self swapEnabled] ? @"     •     Waiting for both displays" : @""];
+            [current[@"swap_active"] boolValue] ? @"     •     Desktop mapping active" : [self swapEnabled] ? @"     •     Waiting for displays" : @""];
     }
-    self.save.enabled = self.dirty;
+    self.status.toolTip = self.status.stringValue;
+    [self refreshButtons];
 }
 
 - (void)reloadControls {
     NSDictionary *displays = self.draft[@"displays"];
-    if (!displays[self.selected ?: @""]) self.selected = SortedNames(displays).firstObject;
+    self.tileCatalog = self.snapshot[@"tiles"];
+    self.tileRects = [NSMutableDictionary new];
+    NSMutableDictionary *labels = [NSMutableDictionary new];
+    NSMutableSet *represented = [NSMutableSet new];
+    for (NSString *id in self.tileCatalog) {
+        NSDictionary *tile = self.tileCatalog[id];
+        NSString *device = tile[@"device"];
+        if (!displays[device]) continue;
+        labels[id] = tile[@"label"];
+        [represented addObject:device];
+        NSString *monitor = [tile[@"monitor"] isKindOfClass:NSString.class] ? tile[@"monitor"] : nil;
+        self.tileRects[id] = monitor ? (self.draft[@"monitors"][device][monitor] ?: [tile[@"rect"] mutableCopy]) : displays[device];
+    }
+    // A saved anchor may belong to an unplugged device. Only a newly added
+    // device in this draft needs a provisional rectangle.
+    for (NSString *device in displays)
+        if (![represented containsObject:device] && !self.snapshot[@"profile"][@"layout"][@"displays"][device])
+            self.tileRects[device] = displays[device];
+    if (!self.tileRects[self.selected ?: @""]) self.selected = SortedNames(self.tileRects).firstObject;
     NSMutableArray *order = self.draft[@"priority"] ?: [NSMutableArray new];
     for (NSString *name in SortedNames(displays)) if (![order containsObject:name]) [order addObject:name];
     self.draft[@"priority"] = order;
     [self.selection removeAllItems];
-    for (NSString *name in SortedNames(displays)) Choice(self.selection, name, name);
-    self.canvas.displays = displays;
+    for (NSString *name in SortedNames(self.tileRects)) Choice(self.selection, labels[name] ?: name, name);
+    self.canvas.displays = self.tileRects;
+    self.canvas.labels = labels;
     [self updateSelection];
     [self updatePriority:nil];
     [self updateDevices];
 }
 
+- (NSString *)deviceForTile:(NSString *)tile {
+    if (!tile) return nil;
+    NSString *source = [self sourceOf:tile];
+    if ([source hasSuffix:@"/@virtual"]) return source.stringByDeletingLastPathComponent;
+    return self.tileCatalog[source][@"device"] ?: [source componentsSeparatedByString:@"/"].firstObject;
+}
+
+- (NSMutableDictionary *)editableTile:(NSString *)name {
+    NSMutableDictionary *rect = self.tileRects[name];
+    NSDictionary *tile = self.tileCatalog[name];
+    NSString *monitor = [tile[@"monitor"] isKindOfClass:NSString.class] ? tile[@"monitor"] : nil;
+    if (rect && monitor) {
+        NSString *device = tile[@"device"];
+        if (!self.draft[@"monitors"]) self.draft[@"monitors"] = [NSMutableDictionary new];
+        if (!self.draft[@"monitors"][device]) self.draft[@"monitors"][device] = [NSMutableDictionary new];
+        self.draft[@"monitors"][device][monitor] = rect;
+    }
+    return rect;
+}
+
 - (void)updateSelection {
     SelectChoice(self.selection, self.selected);
     self.canvas.selected = self.selected;
+    [self refreshAssignments];
     [self updateCoordinates];
     [self.mappings removeAllItems];
-    NSDictionary *map = self.selected ? self.draft[@"keymap"][self.selected] : nil;
+    NSString *device = [self deviceForTile:self.selected];
+    self.keyHeading.stringValue = device ? [NSString stringWithFormat:@"Key mappings for %@", device] : @"Key mappings";
+    NSDictionary *map = device ? self.draft[@"keymap"][device] : nil;
     for (NSString *code in SortedNames(map)) {
         Choice(self.mappings, [NSString stringWithFormat:@"%@ → %@", [self nameForKey:@(code.intValue)],
                                [self nameForKey:map[code]]], @(code.intValue));
@@ -307,7 +717,7 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
 }
 
 - (void)updateCoordinates {
-    NSDictionary *display = self.selected ? self.draft[@"displays"][self.selected] : nil;
+    NSDictionary *display = self.selected ? self.tileRects[self.selected] : nil;
     NSArray *names = @[@"x", @"y", @"width", @"height"];
     for (NSUInteger i = 0; i < names.count; i++) {
         self.coordinates[i].integerValue = [display[names[i]] integerValue];
@@ -316,13 +726,18 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     self.canvas.needsDisplay = YES;
 }
 
+- (void)controlTextDidChange:(NSNotification *)note {
+    if (!self.pending && !self.dirty && [self.coordinates containsObject:note.object])
+        [self changed];
+}
+
 - (void)controlTextDidEndEditing:(NSNotification *)note {
     NSUInteger index = [self.coordinates indexOfObjectIdenticalTo:note.object];
-    if (index == NSNotFound || !self.selected) return;
+    if (index == NSNotFound || !self.selected || self.pending) return;
     NSString *key = (@[@"x", @"y", @"width", @"height"])[index];
-    NSMutableDictionary *display = self.draft[@"displays"][self.selected];
+    NSDictionary *display = self.tileRects[self.selected];
     NSNumber *value = @([note.object integerValue]);
-    if (![display[key] isEqual:value]) { display[key] = value; [self changed]; }
+    if (![display[key] isEqual:value]) { [self editableTile:self.selected][key] = value; [self changed]; }
     self.canvas.needsDisplay = YES;
 }
 
@@ -330,22 +745,24 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
 - (void)pickMapping:(id)sender {
     NSNumber *key = self.mappings.selectedItem.representedObject;
     if (!key || !self.selected) return;
-    NSNumber *target = self.draft[@"keymap"][self.selected][key.stringValue];
+    NSNumber *target = self.draft[@"keymap"][[self deviceForTile:self.selected]][key.stringValue];
     SelectChoice(self.source, key); SelectChoice(self.target, target);
 }
 - (void)setMapping:(id)sender {
     NSNumber *from = self.source.selectedItem.representedObject;
     NSNumber *to = self.target.selectedItem.representedObject;
-    if (!self.selected || !from.integerValue || !to.integerValue) return;
+    if (self.pending || !self.selected || !from.integerValue || !to.integerValue) return;
+    if (!self.draft[@"keymap"]) self.draft[@"keymap"] = [NSMutableDictionary new];
     NSMutableDictionary *mappings = self.draft[@"keymap"];
-    if (!mappings[self.selected]) mappings[self.selected] = [NSMutableDictionary new];
-    mappings[self.selected][from.stringValue] = to;
+    NSString *device = [self deviceForTile:self.selected];
+    if (!mappings[device]) mappings[device] = [NSMutableDictionary new];
+    mappings[device][from.stringValue] = to;
     [self updateSelection]; [self changed];
 }
 - (void)removeMapping:(id)sender {
     NSNumber *key = self.mappings.selectedItem.representedObject;
-    if (!key || !self.selected) return;
-    [self.draft[@"keymap"][self.selected] removeObjectForKey:key.stringValue];
+    if (self.pending || !key || !self.selected) return;
+    [self.draft[@"keymap"][[self deviceForTile:self.selected]] removeObjectForKey:key.stringValue];
     [self updateSelection]; [self changed];
 }
 
@@ -357,6 +774,7 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     SelectChoice(self.priority, name);
 }
 - (void)movePriority:(NSInteger)step {
+    if (self.pending) return;
     NSInteger i = self.priority.indexOfSelectedItem, next = i + step;
     NSMutableArray *order = self.draft[@"priority"];
     if (i < 0 || next < 0 || next >= (NSInteger)order.count) return;
@@ -371,28 +789,87 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     id swap = self.draft[@"swap"];
     return [swap isKindOfClass:NSDictionary.class] && (swap[@"enabled"] == nil || [swap[@"enabled"] boolValue]);
 }
-- (void)fillMonitors:(NSPopUpButton *)picker platform:(NSString *)platform {
-    NSDictionary *previous = picker.selectedItem.representedObject;
-    NSDictionary *swap = [self.draft[@"swap"] isKindOfClass:NSDictionary.class] ? self.draft[@"swap"] : nil;
-    NSDictionary *devices = self.snapshot[@"devices"];
-    [picker removeAllItems];
-    for (NSString *name in SortedNames(devices)) {
-        if (![devices[name][@"platform"] isEqual:platform] || !self.draft[@"displays"][name]) continue;
-        for (NSDictionary *display in devices[name][@"displays"]) {
-            Choice(picker, [NSString stringWithFormat:@"%@ · %@", name, display[@"label"]],
-                   @{@"device": name, @"id": display[@"id"]});
+- (NSString *)sourceOf:(NSString *)tile {
+    return self.sources[tile] ?: tile;
+}
+
+- (NSString *)desktopLabel:(NSString *)source forTile:(NSString *)tile {
+    NSString *label = self.snapshot[@"source_options"][tile][source];
+    if (label) return label;
+    if ([source hasSuffix:@"/@virtual"]) return [@"Virtual desktop · " stringByAppendingString:source.stringByDeletingLastPathComponent];
+    return self.tileCatalog[source][@"label"] ?: source;
+}
+
+- (void)updateVirtualInfo {
+    NSDictionary *active = self.activeConfiguration;
+    if (!active) return;
+    BOOL paused = NO;
+    for (NSString *tile in active[@"sources"]) {
+        NSString *saved = active[@"sources"][tile];
+        if (![saved isEqual:tile] && [self.initialSources[tile] isEqual:tile]) {
+            paused = YES;
+            break;
         }
     }
-    NSString *device = swap[platform], *identifier = swap[[platform stringByAppendingString:@"_display"]];
-    if (device && identifier && ([self swapEnabled] || !previous)) previous = @{@"device":device, @"id":identifier};
-    SelectChoice(picker, previous);
-    picker.enabled = ![self swapEnabled] && picker.numberOfItems > 0;
+    NSString *details = [self.sources isEqual:self.initialSources]
+        ? paused ? @"Saved desktops paused · Reapply to resume" : @"Saved desktop assignments"
+        : @"Preview · Save to apply";
+    self.virtualInfo.stringValue = [NSString stringWithFormat:@"%@ · %@", details, self.physical.titleOfSelectedItem];
+    self.virtualInfo.toolTip = self.virtualInfo.stringValue;
 }
+
+- (void)refreshAssignments {
+    NSCountedSet *counts = [NSCountedSet new];
+    for (NSString *name in self.tileRects) [counts addObject:[self sourceOf:name]];
+    NSMutableDictionary *desktops = [NSMutableDictionary new];
+    for (NSString *name in self.tileRects) {
+        NSString *source = [self sourceOf:name];
+        NSString *label = [self desktopLabel:source forTile:name];
+        desktops[name] = [counts countForObject:source] > 1 ? [@"Mirror · " stringByAppendingString:label] : label;
+    }
+    self.canvas.desktops = desktops;
+    self.canvas.needsDisplay = YES;
+    [self.desktopSource removeAllItems];
+    if (self.selected) {
+        NSDictionary *options = self.snapshot[@"source_options"][self.selected];
+        NSString *current = [self sourceOf:self.selected];
+        NSArray *ordered = [options keysSortedByValueUsingSelector:@selector(localizedStandardCompare:)];
+        for (NSString *source in ordered) {
+            NSString *label = [self desktopLabel:source forTile:self.selected];
+            if ([source isEqual:self.selected]) label = [label stringByAppendingString:@" (original)"];
+            Choice(self.desktopSource, label, source);
+        }
+        if (!options[current]) {
+            NSString *label = [self desktopLabel:current forTile:self.selected];
+            Choice(self.desktopSource, [label stringByAppendingString:@" (unavailable)"], current);
+            self.desktopSource.lastItem.enabled = NO;
+        }
+        SelectChoice(self.desktopSource, current);
+        self.desktopSource.toolTip = self.desktopSource.titleOfSelectedItem;
+        NSMutableArray *mirrors = [NSMutableArray new];
+        for (NSString *other in SortedNames(self.tileRects))
+            if (![other isEqual:self.selected] && [[self sourceOf:other] isEqual:current])
+                [mirrors addObject:self.tileCatalog[other][@"label"] ?: other];
+        self.desktopInfo.stringValue = mirrors.count
+            ? [@"Mirrored with " stringByAppendingString:[mirrors componentsJoinedByString:@", "]]
+            : @"Choose the same desktop on two monitors to mirror it.";
+        self.desktopInfo.toolTip = self.desktopInfo.stringValue;
+    }
+    self.desktopSource.enabled = self.desktopSource.numberOfItems > 1 && !self.pending;
+    [self updateVirtualInfo];
+}
+
+- (void)assignDesktop:(id)sender {
+    NSString *source = self.desktopSource.selectedItem.representedObject;
+    if (!source || self.pending || !self.selected || [source isEqual:[self sourceOf:self.selected]]) return;
+    // Physical displays are independent targets. Reusing a source mirrors it.
+    self.sources[self.selected] = source;
+    [self updateSelection];
+    [self changed];
+}
+
 - (void)updateDevices {
-    [self fillMonitors:self.windowsDisplay platform:@"windows"];
-    [self fillMonitors:self.macDisplay platform:@"mac"];
-    self.swap.title = [self swapEnabled] ? @"Stop swap" : @"Swap displays";
-    self.swap.enabled = [self swapEnabled] || (self.windowsDisplay.numberOfItems && self.macDisplay.numberOfItems);
+    [self refreshAssignments];
     NSString *old = self.unlisted.selectedItem.representedObject;
     [self.unlisted removeAllItems];
     for (NSString *name in SortedNames(self.snapshot[@"devices"]))
@@ -401,7 +878,7 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
 }
 - (void)addDevice:(id)sender {
     NSString *name = self.unlisted.selectedItem.representedObject;
-    if (!name || self.draft[@"displays"][name]) return;
+    if (self.pending || !name || self.draft[@"displays"][name]) return;
     NSInteger x = 0;
     for (NSDictionary *rect in [self.draft[@"displays"] allValues]) x = MAX(x, NSMaxX(DisplayRect(rect)));
     id bounds = self.snapshot[@"devices"][name][@"bounds"];
@@ -411,39 +888,152 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
     self.selected = name;
     [self reloadControls]; [self changed];
 }
-- (void)toggleSwap:(id)sender {
-    if (!self.draft || self.pending) return;
-    NSDictionary *win = self.windowsDisplay.selectedItem.representedObject;
-    NSDictionary *mac = self.macDisplay.selectedItem.representedObject;
-    if ([self swapEnabled]) self.draft[@"swap"][@"enabled"] = @NO;
-    else if (win && mac) self.draft[@"swap"] = [@{@"windows":win[@"device"], @"windows_display":win[@"id"],
-        @"mac":mac[@"device"], @"mac_display":mac[@"id"], @"enabled":@YES} mutableCopy];
-    else return;
-    [self changed]; [self saveLayout:sender]; [self updateDevices];
+- (BOOL)readyToSwitch {
+    [self.window makeFirstResponder:nil];
+    if (self.pending || self.dirty || !self.activeConfiguration) {
+        [self refreshConfigurations];
+        return NO;
+    }
+    return YES;
 }
+
+- (void)editShortcuts:(id)sender {
+    if (![self readyToSwitch]) return;
+    NSDictionary *keys = [[OKOMShortcuts new] runWithCatalog:self.snapshot[@"configurations"] state:self.state];
+    if (keys) [self submit:@{@"kind":@"set_shortcuts", @"shortcuts":keys}];
+}
+
+- (void)switchConfiguration:(NSPopUpButton *)picker {
+    if (![self readyToSwitch]) return;
+    NSString *configID = picker.selectedItem.representedObject;
+    if (picker == self.physical)
+        configID = [self configurationsUsing:configID].firstObject[@"id"];
+    // Do not display the selected option as active until the service accepts it.
+    [self refreshConfigurations];
+    if (configID && ![configID isEqual:self.activeConfiguration[@"id"]])
+        [self submit:@{@"kind":@"select_virtual", @"id":configID}];
+}
+
+- (void)reapplyConfiguration:(id)sender {
+    if ([self readyToSwitch])
+        [self submit:@{@"kind":@"select_virtual", @"id":self.activeConfiguration[@"id"]}];
+}
+
+- (void)editConfiguration:(NSButton *)sender {
+    if (![self readyToSwitch]) return;
+    NSString *kind = sender.identifier;
+    BOOL physical = [kind hasSuffix:@"_physical"];
+    BOOL create = [kind hasPrefix:@"create_"];
+    BOOL remove = [kind hasPrefix:@"delete_"];
+    NSString *type = physical ? @"physical layout" : @"virtual configuration";
+    NSPopUpButton *picker = physical ? self.physical : self.virtualConfiguration;
+    NSString *itemID = picker.selectedItem.representedObject;
+    if (!itemID) return;
+    NSMutableDictionary *operation = [@{@"kind":kind} mutableCopy];
+    if (!create) operation[@"id"] = itemID;
+    if (create && !physical) operation[@"physical_id"] = self.physical.selectedItem.representedObject;
+    NSAlert *alert = [NSAlert new];
+    if (remove) {
+        alert.messageText = [NSString stringWithFormat:@"Delete %@ “%@”?", type, picker.titleOfSelectedItem];
+        if (physical) {
+            NSArray *names = [[self configurationsUsing:itemID] valueForKey:@"name"];
+            alert.informativeText = [NSString stringWithFormat:
+                @"This also deletes the linked virtual configurations (%@) on all devices. OKOM will switch to another layout.",
+                [names componentsJoinedByString:@", "]];
+        } else {
+            alert.informativeText = @"OKOM will delete this configuration on all devices and apply another one using this physical layout.";
+        }
+        [alert addButtonWithTitle:@"Cancel"];
+        [alert addButtonWithTitle:@"Delete"];
+        if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    } else {
+        alert.messageText = [NSString stringWithFormat:@"%@ %@", create ? @"New" : @"Rename", type];
+        if (create && physical)
+            alert.informativeText = @"Copy the current monitor positions and start with the original desktops.";
+        if (create && !physical)
+            alert.informativeText = [NSString stringWithFormat:
+                @"Copy the desktop assignments and share the monitor positions in “%@”.", self.physical.titleOfSelectedItem];
+        NSTextField *field = [NSTextField textFieldWithString:create ? @"" : picker.titleOfSelectedItem];
+        field.frame = NSMakeRect(0, 0, 310, 24);
+        field.placeholderString = physical ? @"e.g. Home office" : @"e.g. Presentation";
+        field.accessibilityLabel = @"Configuration name";
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:create ? @"Create" : @"Rename"];
+        [alert addButtonWithTitle:@"Cancel"];
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!name.length) {
+            self.lastError = @"Choose a non-empty name.";
+            return;
+        }
+        if (!create && [name isEqual:picker.titleOfSelectedItem]) return;
+        operation[@"name"] = name;
+    }
+    [self submit:operation];
+}
+
+- (void)restoreDisplays:(id)sender {
+    if ([self readyToSwitch] && [self swapEnabled]) [self submit:@{@"kind":@"restore"}];
+}
+
+- (void)discardEdits:(id)sender {
+    if (!self.dirty || self.pending) return;
+    [self.window makeFirstResponder:nil];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Discard unsaved edits and reload the shared layout?";
+    [alert addButtonWithTitle:@"Keep editing"];
+    [alert addButtonWithTitle:@"Discard edits"];
+    if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    NSDictionary *current = ReadLayoutJSON([self.state URLByAppendingPathComponent:@"native-layout.json"]);
+    if (!current) return;
+    self.lastError = nil;
+    [self loadSnapshot:current];
+}
+
 - (void)changed {
     self.dirty = YES;
-    self.save.enabled = !self.pending;
-    self.status.stringValue = @"Unsaved changes";
+    self.lastError = nil;
+    [self refreshButtons];
+    self.status.stringValue = @"Unsaved changes · Save or discard edits before switching configurations.";
 }
+
 - (void)saveLayout:(id)sender {
-    if (self.pending || !self.draft) return;
-    [self.window makeFirstResponder:self.window.contentView];
+    [self.window makeFirstResponder:nil];
+    if (self.pending || !self.dirty || self.changedRemotely) return;
+    // Keep the exact tiles shown on the canvas, including unmoved screens.
+    for (NSString *name in self.tileRects) [self editableTile:name];
+    NSMutableDictionary *operation = [@{@"kind":@"save"} mutableCopy];
+    if (![self.sources isEqual:self.initialSources]) operation[@"sources"] = self.sources;
+    [self submit:operation];
+}
+
+- (void)submit:(NSDictionary *)operation {
+    if (self.pending || !self.draft || !self.version) return;
     NSString *request = NSUUID.UUID.UUIDString;
     NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"id":request, @"version":self.version, @"layout":self.draft}
-                                                    options:0 error:&error];
+    // The receiver owns the catalog. Send only this layout and the requested change.
+    NSMutableDictionary *layout = [self.draft mutableCopy];
+    [layout removeObjectForKey:@"configurations"];
+    NSDictionary *edit = @{@"id":request, @"version":self.version, @"layout":layout, @"operation":operation};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:edit options:0 error:&error];
     NSURL *url = [self.state URLByAppendingPathComponent:@"native-layout-edit.json"];
-    if (![data writeToURL:url options:NSDataWritingAtomic error:&error]) {
-        self.status.stringValue = error.localizedDescription ?: @"The layout could not be saved.";
+    NSURL *tmp = [self.state URLByAppendingPathComponent:[request stringByAppendingString:@".tmp"]];
+    if (![data writeToURL:tmp options:0 error:&error] ||
+        ![NSFileManager.defaultManager moveItemAtURL:tmp toURL:url error:&error]) {
+        [NSFileManager.defaultManager removeItemAtURL:tmp error:NULL];
+        self.lastError = error.localizedDescription ?: @"The layout could not be saved.";
+        self.status.stringValue = self.lastError;
         return;
     }
     self.pending = request;
+    self.lastError = nil;
     self.deadline = [NSDate dateWithTimeIntervalSinceNow:3];
-    self.status.stringValue = @"Saving layout…";
-    self.save.enabled = NO;
+    self.status.stringValue = @"Applying configuration…";
+    [self refreshButtons];
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (self.pending) return NO;
     if (!self.dirty) return YES;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Discard unsaved layout changes?";
@@ -459,8 +1049,13 @@ static void SelectChoice(NSPopUpButton *picker, id value) {
 
 static OKOMLayoutWindow *layoutWindow;
 
+bool okom_layout_has_edits(void) {
+    return layoutWindow.refresh.valid && (layoutWindow.dirty || layoutWindow.pending != nil);
+}
+
 void okom_show_layout(NSURL *state) {
-    if (!layoutWindow.window.isVisible) layoutWindow = [[OKOMLayoutWindow alloc] initWithState:state];
+    if (!layoutWindow.refresh.valid) layoutWindow = [[OKOMLayoutWindow alloc] initWithState:state];
+    if (layoutWindow.window.miniaturized) [layoutWindow.window deminiaturize:nil];
     [layoutWindow showWindow:nil];
     [layoutWindow.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];

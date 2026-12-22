@@ -3,6 +3,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+double okom_double_click_interval(void) {
+    @autoreleasepool {
+        return NSEvent.doubleClickInterval;
+    }
+}
+
 bool okom_read_aux_button(CGEventRef event, uint16_t *key, bool *down) {
     @autoreleasepool {
         NSEvent *native = [NSEvent eventWithCGEvent:event];
